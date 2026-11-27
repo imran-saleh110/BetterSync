@@ -1,5 +1,6 @@
 import {
   App,
+  DataAdapter,
   Notice,
   Plugin,
   PluginSettingTab,
@@ -19,6 +20,7 @@ import {
   type SyncState,
 } from './types';
 import {
+  cleanRelPath,
   contentHash,
   isIgnored,
   keyOf,
@@ -31,6 +33,13 @@ const DEFAULT_SETTINGS: ObsyncSettings = {
   token: '',
   remoteRoot: '/obsync',
   autoSync: true,
+  syncConfig: true,
+  // Device-specific / regenerated files that should not follow the vault around.
+  configExcludes: [
+    '.obsidian/workspace.json',
+    '.obsidian/workspace-mobile.json',
+    '.obsidian/cache',
+  ],
 };
 
 class SkipAction extends Error {}
@@ -113,7 +122,23 @@ export default class ObsyncPlugin extends Plugin {
 
   private async loadSettings(): Promise<void> {
     const saved = (await this.loadData()) as Partial<ObsyncSettings> | null;
-    this.config = { ...DEFAULT_SETTINGS, ...(saved ?? {}) };
+    const excludes = Array.isArray(saved?.configExcludes)
+      ? saved.configExcludes.filter((value): value is string => typeof value === 'string')
+      : [...DEFAULT_SETTINGS.configExcludes];
+    this.config = {
+      ...DEFAULT_SETTINGS,
+      ...(saved ?? {}),
+      configExcludes: excludes.map((value) => cleanRelPath(value).replace(/\/+$/, '')).filter(Boolean),
+    };
+  }
+
+  /** Paths that must never be read from or written to Dropbox. */
+  private ignored(relPath: string): boolean {
+    return isIgnored(relPath, {
+      syncConfig: this.config.syncConfig,
+      configExcludes: this.config.configExcludes,
+      ownPluginDir: this.manifest.dir ?? '',
+    });
   }
 
   async saveSettings(): Promise<void> {
@@ -155,6 +180,12 @@ export default class ObsyncPlugin extends Plugin {
     await this.persistState();
     this.setStatus('idle');
     this.notify('Obsync: sync state reset. Next sync starts from scratch.', true);
+    this.enqueueSync(true);
+  }
+
+  /** Force a full remote listing on the next run (used after ignore-rule changes). */
+  requestFullSync(): void {
+    this.invalidateRemoteView();
     this.enqueueSync(true);
   }
 
@@ -302,7 +333,7 @@ export default class ObsyncPlugin extends Plugin {
     // Folders are not synced (Dropbox folders are created on demand), and marking
     // them dirty would leave entries that never match a file action.
     if (file instanceof TFolder) return;
-    if (isIgnored(file.path)) return;
+    if (this.ignored(file.path)) return;
     this.state.dirty[keyOf(file.path)] = Date.now();
     void this.persistState();
     this.scheduleSync(1200);
@@ -310,7 +341,7 @@ export default class ObsyncPlugin extends Plugin {
 
   private onDelete(file: TAbstractFile): void {
     if (file instanceof TFolder) return;
-    if (isIgnored(file.path)) return;
+    if (this.ignored(file.path)) return;
     const key = keyOf(file.path);
     this.state.pendingDeletes[key] = Date.now();
     delete this.state.dirty[key];
@@ -319,7 +350,7 @@ export default class ObsyncPlugin extends Plugin {
   }
 
   private onRename(file: TAbstractFile, oldPath: string): void {
-    if (isIgnored(oldPath) && isIgnored(file.path)) return;
+    if (this.ignored(oldPath) && this.ignored(file.path)) return;
 
     if (file instanceof TFolder) {
       const oldPrefix = keyOf(oldPath) + '/';
@@ -353,11 +384,11 @@ export default class ObsyncPlugin extends Plugin {
   private async scanLocal(): Promise<Map<string, LocalFile>> {
     const files = new Map<string, LocalFile>();
     const adapter = this.app.vault.adapter;
-    for (const file of this.app.vault.getFiles()) {
-      if (isIgnored(file.path)) continue;
-      const key = keyOf(file.path);
+
+    const addFile = async (path: string, stat: { mtime: number; size: number }): Promise<void> => {
+      const key = keyOf(path);
+      if (files.has(key)) return;
       const record = this.state.files[key];
-      const stat = file.stat;
       const cached =
         record &&
         !record.deleted &&
@@ -365,12 +396,48 @@ export default class ObsyncPlugin extends Plugin {
         record.localMtime === stat.mtime &&
         record.localSize === stat.size &&
         Boolean(record.hash);
-      const hash = cached
-        ? record.hash
-        : await contentHash(await adapter.readBinary(file.path));
-      files.set(key, { path: file.path, hash, mtime: stat.mtime });
+      const hash = cached ? record.hash : await contentHash(await adapter.readBinary(path));
+      files.set(key, { path, hash, mtime: stat.mtime });
+    };
+
+    for (const file of this.app.vault.getFiles()) {
+      if (this.ignored(file.path)) continue;
+      await addFile(file.path, file.stat);
+    }
+
+    // Obsidian normally indexes `.obsidian/` too, but walk it through the adapter
+    // as a fallback so config sync does not depend on that detail.
+    if (this.config.syncConfig) {
+      await this.scanConfigFolder(adapter, '.obsidian', addFile);
     }
     return files;
+  }
+
+  private async scanConfigFolder(
+    adapter: DataAdapter,
+    folder: string,
+    addFile: (path: string, stat: { mtime: number; size: number }) => Promise<void>,
+  ): Promise<void> {
+    let listing: { files: string[]; folders: string[] };
+    try {
+      listing = await adapter.list(folder);
+    } catch {
+      return;
+    }
+    for (const path of listing.files) {
+      if (this.ignored(path)) continue;
+      try {
+        const stat = await adapter.stat(path);
+        if (stat) await addFile(path, stat);
+      } catch {
+        // the file vanished between listing and stat
+      }
+    }
+    for (const child of listing.folders) {
+      const path = cleanRelPath(child).replace(/\/+$/, '');
+      if (this.ignored(path)) continue;
+      await this.scanConfigFolder(adapter, path, addFile);
+    }
   }
 
   private async readLocal(path: string): Promise<{ data: ArrayBuffer; hash: string }> {
@@ -602,6 +669,15 @@ export default class ObsyncPlugin extends Plugin {
     return remote;
   }
 
+  /** Drop remote files that the current ignore rules say must stay local. */
+  private visibleRemote(remote: Map<string, RemoteFile>): Map<string, RemoteFile> {
+    const visible = new Map<string, RemoteFile>();
+    for (const [key, file] of remote) {
+      if (!this.ignored(file.path)) visible.set(key, file);
+    }
+    return visible;
+  }
+
   private async runSync(manual: boolean): Promise<void> {
     if (!this.config.token) {
       if (manual || !this.authWarned) {
@@ -625,7 +701,7 @@ export default class ObsyncPlugin extends Plugin {
       this.setStatus('syncing', 'checking files…');
       const local = await this.scanLocal();
 
-      let remote = this.remoteFromState();
+      let remote = this.visibleRemote(this.remoteFromState());
       let nextCursor = this.state.cursor ?? '';
       let nextFullList = this.state.lastFullList ?? 0;
       const fullListDue =
@@ -644,9 +720,10 @@ export default class ObsyncPlugin extends Plugin {
           );
         }
         const full = await client.listFolder(root);
+        const visible = this.visibleRemote(full.files);
         // An accidentally wiped (or wrong) remote folder would otherwise look like
         // "every file was deleted remotely" and delete the whole local vault.
-        if (full.files.size === 0) {
+        if (visible.size === 0) {
           const wouldDelete = Object.entries(this.state.files).filter(
             ([key, record]) => !record.deleted && local.has(key),
           ).length;
@@ -657,7 +734,7 @@ export default class ObsyncPlugin extends Plugin {
             );
           }
         }
-        remote = full.files;
+        remote = visible;
         nextCursor = full.cursor;
         nextFullList = now;
       } else {
@@ -666,12 +743,13 @@ export default class ObsyncPlugin extends Plugin {
           const delta = await client.listChanges(nextCursor, root);
           for (const [key, file] of delta.files) remote.set(key, file);
           for (const key of delta.deleted) remote.delete(key);
+          remote = this.visibleRemote(remote);
           nextCursor = delta.cursor;
         } catch (error) {
           if (!isCursorReset(error)) throw error;
           this.state.cursor = '';
           const full = await client.listFolder(root);
-          remote = full.files;
+          remote = this.visibleRemote(full.files);
           nextCursor = full.cursor;
           nextFullList = now;
         }
@@ -679,7 +757,7 @@ export default class ObsyncPlugin extends Plugin {
 
       if (await this.processMoves(client, local, remote)) {
         const full = await client.listFolder(root);
-        remote = full.files;
+        remote = this.visibleRemote(full.files);
         nextCursor = full.cursor;
         nextFullList = Date.now();
       }
@@ -797,6 +875,45 @@ class ObsyncSettingTab extends PluginSettingTab {
           this.plugin.config.autoSync = value;
           await this.plugin.saveSettings();
         });
+      });
+
+    new Setting(containerEl)
+      .setName('Sync Obsidian config')
+      .setDesc(
+        'Also sync the .obsidian/ folder: settings, themes, snippets and other plugins. ' +
+          "Obsync's own folder (token and state) is always excluded. Other plugins' data.json may contain API keys.",
+      )
+      .addToggle((toggle) => {
+        toggle.setValue(this.plugin.config.syncConfig).onChange(async (value) => {
+          this.plugin.config.syncConfig = value;
+          await this.plugin.saveSettings();
+          this.plugin.requestFullSync();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Config exclusions')
+      .setDesc(
+        'One vault-relative path per line. Files or folders under .obsidian/ that stay local. ' +
+          'Device-specific workspace files and the plugin folder are excluded by default.',
+      )
+      .addTextArea((area) => {
+        area.inputEl.rows = 5;
+        area
+          .setPlaceholder('.obsidian/workspace.json')
+          .setValue(this.plugin.config.configExcludes.join('\n'))
+          .onChange(async (value) => {
+            this.plugin.config.configExcludes = value
+              .split(/\r?\n/)
+              .map((line) => cleanRelPath(line.trim()).replace(/\/+$/, ''))
+              .filter(Boolean);
+            await this.plugin.saveSettings();
+          });
+        // A full listing is needed when previously excluded files become visible.
+        area.inputEl.addEventListener('change', () => this.plugin.requestFullSync());
+      })
+      .addButton((button) => {
+        button.setButtonText('Apply & sync').onClick(() => this.plugin.requestFullSync());
       });
   }
 }

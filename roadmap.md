@@ -32,7 +32,9 @@ These were fixed during the initial audit and are the baseline for the rest of t
       local files still exist.
 - [x] Guard against changing `remoteRoot` without resetting state.
 - [x] `Obsync: Reset sync state` command.
-- [x] 14 unit tests for `planSync` / `util` pass; `npm run build` passes.
+- [x] `.obsidian/` config sync (toggle, per-path exclusions, own plugin folder and
+      `workspace.json`/cache excluded by default).
+- [x] 17 unit tests for `planSync` / `util` / ignore rules pass; `npm run build` passes.
 
 ---
 
@@ -340,16 +342,32 @@ ones failed.
 
 ---
 
+### 17. Harden config sync
+
+**Why:** `.obsidian/` is now synced, which brings new failure modes: device-specific
+files churn, other plugins' `data.json` can contain secrets, and toggling exclusions
+changes which remote files are visible.
+
+**Fix:**
+- Add tests for the `.obsidian/` scan path (including the adapter fallback when
+  Obsidian does not index a config file) and for toggling `syncConfig` on/off.
+- Verify that disabling config sync or adding an exclusion leaves the remote files
+  untouched (they should become invisible, not deleted).
+- Review the default exclusion list and document the secret-bearing files
+  (`plugins/*/data.json`) in the settings UI.
+- Consider a preset: "Settings only" (exclude plugin code and plugin data) vs.
+  "Everything".
+- Watch for config churn: Obsidian rewrites `app.json`, `appearance.json`, and
+  `community-plugins.json` often; make sure this does not cause sync loops.
+
+**Done when:** config sync is covered by tests and its exclusions/secret handling are
+documented.
+
+---
+
 ## P3 — Optional features
 
-- [ ] Selective sync / exclude patterns (beyond the built-in ignores).
-- [ ] Optional sync of selected `.obsidian/` files (excluding the plugin's token and
-      state).
-- [ ] Dry-run / preview of pending uploads, downloads, and deletions.
-- [ ] Bandwidth limiting / large-file scheduling.
-- [ ] Upload sessions for files above Dropbox's 150 MB single-request limit (or an
-      explicit, visible "too large to sync" state).
-- [ ] Conflict history UI.
+- [ ] a visible slider to show syncing state
 - [ ] Mobile-specific testing (adapter rename semantics, memory limits).
 
 ---
@@ -360,8 +378,13 @@ ones failed.
 - **Dropbox exposes no deletion timestamp**, so remote edits vs. local deletions use
   the locally recorded deletion time (or `now` when unknown — see P0 #3).
 - **Empty folders are not synced**; folders are recreated when files arrive.
-- **`.obsidian/`, `.trash/`, `.git/` are ignored**, so plugin settings/snippets are not
-  synced.
+- **`.trash/`, `.git/` and the plugin's own folder are always ignored.** `.obsidian/`
+  is synced by default now, except the plugin folder, `workspace.json`,
+  `workspace-mobile.json`, `.obsidian/cache`, and any custom exclusions. Other
+  plugins' `data.json` may contain API keys, so review what you upload.
+- **Toggling config sync or changing exclusions can make files disappear from the
+  remote view.** Remote files that are now ignored are left in Dropbox, not deleted,
+  but a full listing is required after the change (the settings button does this).
 - **Files are read fully into memory**, so very large attachments are not ideal.
 - **Tombstones are pruned after 180 days**; a device offline longer than that can
   resurrect old files.

@@ -12,7 +12,7 @@ await build({
 });
 
 const { planSync, resolveUploadConflict } = await import('./.build/sync.js');
-const { contentHash, keyOf, toRemotePath, fromRemotePath, headerSafeJson } = await import(
+const { contentHash, isIgnored, keyOf, toRemotePath, fromRemotePath, headerSafeJson } = await import(
   './.build/util.js'
 );
 
@@ -134,6 +134,41 @@ test('upload conflicts reconcile against the real Dropbox file', () => {
 
 test('Unicode-equivalent names collapse to one key', () => {
   assert.equal(keyOf('notes/café.md'), keyOf('notes/cafe\u0301.md'));
+});
+
+test('config folder is ignored unless config sync is enabled', () => {
+  assert.equal(isIgnored('.obsidian/app.json'), true);
+  assert.equal(isIgnored('.obsidian/app.json', { syncConfig: false }), true);
+  assert.equal(isIgnored('.obsidian/app.json', { syncConfig: true }), false);
+  assert.equal(isIgnored('.obsidian/plugins/other/main.js', { syncConfig: true }), false);
+});
+
+test('the plugin own folder and trash/git stay ignored with config sync on', () => {
+  assert.equal(isIgnored('.obsidian/plugins/obsync/data.json', { syncConfig: true }), true);
+  assert.equal(isIgnored('.obsidian/plugins/obsync/state.json', { syncConfig: true }), true);
+  assert.equal(
+    isIgnored('.obsidian/plugins/bettersync/data.json', {
+      syncConfig: true,
+      ownPluginDir: '.obsidian/plugins/bettersync',
+    }),
+    true,
+  );
+  assert.equal(isIgnored('.trash/old.md', { syncConfig: true }), true);
+  assert.equal(isIgnored('.git/config', { syncConfig: true }), true);
+  assert.equal(isIgnored('notes/a.md', { syncConfig: true }), false);
+  assert.equal(isIgnored('obsidian', { syncConfig: true }), false);
+});
+
+test('config exclusions match files and whole folders', () => {
+  const options = {
+    syncConfig: true,
+    configExcludes: ['.obsidian/workspace.json', '.obsidian/cache'],
+  };
+  assert.equal(isIgnored('.obsidian/workspace.json', options), true);
+  assert.equal(isIgnored('.obsidian/workspace-mobile.json', options), false);
+  assert.equal(isIgnored('.obsidian/cache/index.bin', options), true);
+  assert.equal(isIgnored('.obsidian/app.json', options), false);
+  assert.equal(isIgnored('.obsidian/cachex/app.json', options), false);
 });
 
 test('content hash matches Dropbox block-hash algorithm', async () => {

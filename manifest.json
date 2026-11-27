@@ -1,6 +1,6 @@
 {
   "id": "obsync",
-  "name": "Obsync",
+  "name": "BetterSync",
   "version": "1.0.0",
   "minAppVersion": "1.4.0",
   "description": "Simple, robust bidirectional Dropbox sync with last-write-wins conflict resolution.",

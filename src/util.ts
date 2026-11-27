@@ -64,15 +64,49 @@ export async function contentHash(data: ArrayBuffer): Promise<string> {
     .join('');
 }
 
-const IGNORED_PREFIXES = ['.obsidian/', '.trash/', '.git/'];
+const ALWAYS_IGNORED_PREFIXES = ['.trash/', '.git/'];
+const CONFIG_DIR = '.obsidian/';
+/** The plugin's own folder holds the Dropbox token and sync state; never sync it. */
+const OWN_PLUGIN_PREFIX = '.obsidian/plugins/obsync/';
 const IGNORED_NAMES = ['.ds_store', 'desktop.ini', 'thumbs.db'];
 
-export function isIgnored(relPath: string): boolean {
+export interface IgnoreOptions {
+  /** When false, the whole `.obsidian/` folder is ignored. */
+  syncConfig?: boolean;
+  /** Vault-relative paths inside `.obsidian/` that must stay local. */
+  configExcludes?: string[];
+  /** The folder this plugin is installed in, so its token/state never sync. */
+  ownPluginDir?: string;
+}
+
+function matchesPrefix(path: string, prefix: string): boolean {
+  const clean = cleanRelPath(prefix).replace(/\/+$/, '').toLowerCase();
+  if (!clean) return false;
+  return path === clean || path.startsWith(clean + '/');
+}
+
+export function isIgnored(relPath: string, options: IgnoreOptions = {}): boolean {
   const path = keyOf(relPath);
   if (path.endsWith('.obsync-tmp')) return true;
-  if (IGNORED_PREFIXES.some((prefix) => path.startsWith(prefix) || path.includes('/' + prefix))) {
+
+  // These stay local regardless of the config setting.
+  if (ALWAYS_IGNORED_PREFIXES.some((prefix) => path.startsWith(prefix) || path.includes('/' + prefix))) {
     return true;
   }
+  if (matchesPrefix(path, OWN_PLUGIN_PREFIX)) return true;
+  if (options.ownPluginDir && matchesPrefix(path, options.ownPluginDir)) return true;
+
+  if (path === '.obsidian' || path.startsWith(CONFIG_DIR) || path.includes('/' + CONFIG_DIR)) {
+    if (!options.syncConfig) return true;
+    // Also ignore nested `.obsidian` folders (e.g. in a subfolder of the vault).
+    const rel =
+      path === '.obsidian' || path.startsWith(CONFIG_DIR)
+        ? path
+        : path.slice(path.indexOf(CONFIG_DIR));
+    const excludes = options.configExcludes ?? [];
+    return excludes.some((exclude) => matchesPrefix(rel, exclude));
+  }
+
   const name = path.split('/').pop() ?? '';
   return IGNORED_NAMES.includes(name);
 }

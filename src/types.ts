@@ -2,6 +2,10 @@ export interface ObsyncSettings {
   token: string;
   remoteRoot: string;
   autoSync: boolean;
+  /** Sync Obsidian's own config folder (`.obsidian/`) as well as vault files. */
+  syncConfig: boolean;
+  /** Vault-relative paths (files or folders) inside `.obsidian/` that stay local. */
+  configExcludes: string[];
 }
 
 export interface LocalFile {
