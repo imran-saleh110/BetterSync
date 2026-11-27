@@ -103,7 +103,7 @@ test('a download leaves a locally edited file untouched', async () => {
   const { plugin, files } = setup({ 'a.md': edited });
   const before = await contentHash(files['a.md']);
 
-  await expectSkip(plugin.executeAction(client, downloadAction(before === 'x' ? before : 'old-hash')));
+  await expectSkip(plugin.executeAction(client, downloadAction('old-hash')));
 
   assert.equal(await contentHash(files['a.md']), before);
   assert.equal(new TextDecoder().decode(files['a.md']), 'local edit made during download');
