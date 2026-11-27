@@ -11,7 +11,7 @@ await build({
   logLevel: 'silent',
 });
 
-const { planSync, resolveUploadConflict } = await import('./.build/sync.js');
+const { checkDownloadTarget, planSync, resolveUploadConflict } = await import('./.build/sync.js');
 const { contentHash, isIgnored, keyOf, toRemotePath, fromRemotePath, headerSafeJson } = await import(
   './.build/util.js'
 );
@@ -186,4 +186,24 @@ test('content hash matches Dropbox block-hash algorithm', async () => {
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
   assert.equal(empty, emptyDigest);
+});
+
+test('downloads remember the local hash they were planned against', () => {
+  const state = baseState();
+  state.files['a.md'] = { hash: 'h1', rev: 'r1', modified: 1000, localPath: 'a.md' };
+  const actions = planSync(local('h1'), remote(remoteFile('r2', 'h2', 2000)), state);
+  assert.equal(actions[0].type, 'download');
+  assert.equal(actions[0].localHash, 'h1');
+
+  const fresh = planSync(new Map(), remote(remoteFile('r2', 'h2', 2000)), baseState());
+  assert.equal(fresh[0].type, 'download');
+  assert.equal(fresh[0].localHash, null);
+});
+
+test('a download is applied only when the local file still matches the plan', () => {
+  assert.equal(checkDownloadTarget('h1', 'h1'), 'ok');
+  assert.equal(checkDownloadTarget(null, null), 'ok');
+  assert.equal(checkDownloadTarget('h1', 'h2'), 'changed');
+  assert.equal(checkDownloadTarget(null, 'h2'), 'created');
+  assert.equal(checkDownloadTarget('h1', null), 'deleted');
 });

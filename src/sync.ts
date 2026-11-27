@@ -51,10 +51,10 @@ export function planSync(
       if (localChanged && !remoteChanged) {
         actions.push(uploadAction(key, localFile, remoteFile));
       } else if (remoteChanged && !localChanged) {
-        actions.push({ type: 'download', key, remote: remoteFile });
+        actions.push({ type: 'download', key, remote: remoteFile, localHash: localFile.hash });
       } else if (remoteFile.modified >= localFile.mtime) {
         // Tie goes to the remote side for deterministic behavior.
-        actions.push({ type: 'download', key, remote: remoteFile });
+        actions.push({ type: 'download', key, remote: remoteFile, localHash: localFile.hash });
       } else {
         actions.push(uploadAction(key, localFile, remoteFile));
       }
@@ -85,7 +85,7 @@ export function planSync(
 
     if (!localFile && remoteFile) {
       if (!prev || prev.deleted) {
-        actions.push({ type: 'download', key, remote: remoteFile });
+        actions.push({ type: 'download', key, remote: remoteFile, localHash: null });
       } else if (prev.hash === remoteFile.hash && prev.rev === remoteFile.rev) {
         actions.push({
           type: 'deleteRemote',
@@ -96,7 +96,7 @@ export function planSync(
       } else {
         const localDeleteTime = deletedAt ?? prev.deletedAt ?? now;
         if (remoteFile.modified > localDeleteTime) {
-          actions.push({ type: 'download', key, remote: remoteFile });
+          actions.push({ type: 'download', key, remote: remoteFile, localHash: null });
         } else {
           actions.push({
             type: 'deleteRemote',
@@ -133,6 +133,23 @@ export function resolveUploadConflict(
   if (actual.modified > local.mtime) return 'remote';
   // Our version is newer; overwrite it using the real rev.
   return 'retry';
+}
+
+export type DownloadTargetState = 'ok' | 'changed' | 'created' | 'deleted';
+
+/**
+ * Compare the local file as it is now with what planSync saw when it scheduled
+ * the download. Anything but 'ok' means the local side moved while the bytes
+ * were in flight, so applying the download would discard that change.
+ */
+export function checkDownloadTarget(
+  plannedHash: string | null,
+  currentHash: string | null,
+): DownloadTargetState {
+  if (plannedHash === currentHash) return 'ok';
+  if (plannedHash === null) return 'created';
+  if (currentHash === null) return 'deleted';
+  return 'changed';
 }
 
 export function pruneTombstones(state: SyncState, now = Date.now()): void {

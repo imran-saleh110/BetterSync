@@ -10,7 +10,7 @@ import {
   normalizePath,
 } from 'obsidian';
 import { DropboxClient, DropboxError, isCursorReset } from './dropbox';
-import { planSync, pruneTombstones, resolveUploadConflict } from './sync';
+import { checkDownloadTarget, planSync, pruneTombstones, resolveUploadConflict } from './sync';
 import {
   emptyState,
   type Action,
@@ -445,6 +445,13 @@ export default class ObsyncPlugin extends Plugin {
     return { data, hash: await contentHash(data) };
   }
 
+  /** Hash of a local file, or null when it does not exist. */
+  private async localHashOrNull(path: string): Promise<string | null> {
+    const adapter = this.app.vault.adapter;
+    if (!(await adapter.exists(path))) return null;
+    return (await this.readLocal(path)).hash;
+  }
+
   private async writeLocal(path: string, data: ArrayBuffer, hash: string, mtime: number): Promise<void> {
     const adapter = this.app.vault.adapter;
     for (const folder of parentFolders(path)) {
@@ -568,6 +575,13 @@ export default class ObsyncPlugin extends Plugin {
           throw new Error(`Downloaded content is corrupt: ${action.remote.path}`);
         }
         const localPath = this.state.files[action.key]?.localPath ?? action.remote.path;
+        // Re-check the local side now that the bytes are here: the user may have
+        // edited, deleted, or created this file while the download was in flight.
+        // Skipping is always safe; the next sync re-plans from fresh hashes.
+        const currentHash = await this.localHashOrNull(localPath);
+        if (checkDownloadTarget(action.localHash, currentHash) !== 'ok') {
+          throw new SkipAction();
+        }
         await this.writeLocal(localPath, data, hash, action.remote.modified);
         return { localSize: data.byteLength, remotePath: action.remote.remotePath };
       }
@@ -768,35 +782,72 @@ export default class ObsyncPlugin extends Plugin {
         actions.length ? `${actions.length} change${actions.length === 1 ? '' : 's'}` : 'up to date',
       );
 
+      let remoteViewStale = false;
       for (const action of actions) {
         try {
           const result = await this.executeAction(client, action);
           this.applyAction(action, result);
           await this.persistState();
         } catch (error) {
-          if (error instanceof SkipAction) continue;
+          if (error instanceof SkipAction) {
+            // The plan was based on a file that has since changed. A skipped
+            // download also means this run consumed a remote delta it did not
+            // apply, so the next run must re-list instead of using the cursor.
+            if (action.type === 'download') remoteViewStale = true;
+            continue;
+          }
           if (error instanceof RemoteWinsError) {
-            // The file already in Dropbox is newer: keep it locally too.
-            const download: Action = { type: 'download', key: action.key, remote: error.remote };
-            const result = await this.executeAction(client, download);
-            this.applyAction(download, result);
-            await this.persistState();
+            // The file already in Dropbox is newer: keep it locally too, but
+            // only if the local file still matches what we planned around.
+            const download: Action = {
+              type: 'download',
+              key: action.key,
+              remote: error.remote,
+              localHash: action.type === 'upload' ? action.hash : null,
+            };
+            try {
+              const result = await this.executeAction(client, download);
+              this.applyAction(download, result);
+              await this.persistState();
+            } catch (retry) {
+              if (retry instanceof SkipAction) {
+                remoteViewStale = true;
+                continue;
+              }
+              throw retry;
+            }
             continue;
           }
           throw error;
         }
       }
 
-      // Only advance the cursor after every action succeeded, so a retry sees the same delta.
-      this.state.cursor = nextCursor;
+      if (remoteViewStale) {
+        // Do not keep a cursor that skips over changes we refused to apply.
+        this.state.cursor = '';
+        this.state.lastFullList = 0;
+      } else {
+        // Only advance the cursor after every action succeeded, so a retry sees the same delta.
+        this.state.cursor = nextCursor;
+        this.state.lastFullList = nextFullList;
+      }
       this.state.cursorRoot = root;
-      this.state.lastFullList = nextFullList;
       this.state.lastSyncAt = Date.now();
       this.lastSyncAt = this.state.lastSyncAt;
       pruneTombstones(this.state);
       await this.persistState();
       this.setStatus('idle');
-      if (manual) this.notify(`Obsync: synced ${actions.length} change(s).`, true);
+      if (remoteViewStale) {
+        this.scheduleSync(1500);
+        if (manual) {
+          this.notify(
+            'Obsync: a file changed while it was downloading and was left untouched. Retrying.',
+            true,
+          );
+        }
+      } else if (manual) {
+        this.notify(`Obsync: synced ${actions.length} change(s).`, true);
+      }
     } catch (error) {
       console.error('Obsync sync failed', error);
       const message = error instanceof Error ? error.message : String(error);

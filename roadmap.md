@@ -35,12 +35,23 @@ These were fixed during the initial audit and are the baseline for the rest of t
 - [x] `.obsidian/` config sync (toggle, per-path exclusions, own plugin folder and
       `workspace.json`/cache excluded by default).
 - [x] 17 unit tests for `planSync` / `util` / ignore rules pass; `npm run build` passes.
+- [x] **P0 #1 — downloads no longer overwrite a concurrent local edit, delete, or
+      create.** Each download remembers the local hash it was planned against,
+      re-hashes the file right before writing, and skips (forcing a full re-list on
+      the next run) when the local side moved.
 
 ---
 
 ## P0 — Data safety and availability
 
 ### 1. Do not let a download overwrite a concurrent local edit or delete
+
+> **Status: done (2026-11-27).** `planSync` now records `localHash` on every
+> download; `executeAction('download')` re-reads the local file after the bytes
+> arrive and throws `SkipAction` if the hash differs, the file was deleted, or a
+> file appeared where there was none. A skipped download clears the Dropbox cursor
+> so the next run re-lists, and schedules a retry. Covered by two unit tests; the
+> fake-adapter integration test remains part of P2 #12.
 
 **Why:** `executeAction('download')` (`src/main.ts`, case `'download'`) writes the
 remote file without re-checking what happened locally since `planSync` ran. Upload

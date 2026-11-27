@@ -69,7 +69,13 @@ export type Action =
       hash: string;
       mtime: number;
     }
-  | { type: 'download'; key: string; remote: RemoteFile }
+  | {
+      type: 'download';
+      key: string;
+      remote: RemoteFile;
+      /** Local hash when the download was planned; null if the file did not exist. */
+      localHash: string | null;
+    }
   | { type: 'deleteRemote'; key: string; remotePath: string; rev: string }
   | { type: 'deleteLocal'; key: string; localPath: string; hash: string }
   | { type: 'tombstone'; key: string; prev: StateRecord };
