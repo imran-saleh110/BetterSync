@@ -72,6 +72,12 @@ interface ActionResult {
   remotePath?: string;
 }
 
+interface SyncProgress {
+  done: number;
+  total: number;
+  file?: string;
+}
+
 export default class BetterSyncPlugin extends Plugin {
   config: BetterSyncSettings = { ...DEFAULT_SETTINGS };
   private state: SyncState = emptyState();
@@ -80,12 +86,17 @@ export default class BetterSyncPlugin extends Plugin {
   private syncTimer: number | null = null;
   private startupTimer: number | null = null;
   private lastNotice = 0;
-  private authWarned = false;
+  /** Public so the settings tab can reset the warning when the token changes. */
+  authWarned = false;
   private running = false;
   private ribbonEl: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
+  private statusTextEl: HTMLElement | null = null;
   private statusMode: 'idle' | 'queued' | 'syncing' | 'error' = 'idle';
   private statusDetail = '';
+  private progress: SyncProgress = { done: 0, total: 0 };
+  private progressEl: HTMLElement | null = null;
+  private startupSyncDone = false;
   private lastSyncAt = 0;
   private ensuredRoot = '';
   /** Paths written by us recently; their vault events are not user changes. */
@@ -118,6 +129,11 @@ export default class BetterSyncPlugin extends Plugin {
     });
 
     this.statusEl = this.addStatusBarItem();
+    // Keep the text in its own child: statusEl.setText() replaces all children
+    // and would otherwise remove the progress bar on every refresh.
+    this.statusTextEl = this.statusEl.createEl('span', { cls: 'bettersync-status-text' });
+    this.progressEl = this.statusEl.createEl('div', { cls: 'bettersync-progress' });
+    this.progressEl.createEl('div', { cls: 'bettersync-progress-bar' });
     this.refreshStatus();
     this.registerInterval(window.setInterval(() => this.refreshStatus(), 30_000));
 
@@ -126,11 +142,10 @@ export default class BetterSyncPlugin extends Plugin {
     this.registerEvent(this.app.vault.on('delete', (file) => this.onDelete(file)));
     this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.onRename(file, oldPath)));
 
-    this.app.workspace.onLayoutReady(() => {
-      this.startupTimer = window.setTimeout(() => {
-        if (this.config.autoSync) this.enqueueSync(false);
-      }, 5000);
-    });
+    // Mobile layouts can be late (or never report ready if the app starts in the
+    // background). Keep a fallback timer so auto sync still starts either way.
+    this.scheduleStartupSync(5000);
+    this.app.workspace.onLayoutReady(() => this.scheduleStartupSync(1000));
   }
 
   onunload(): void {
@@ -157,6 +172,26 @@ export default class BetterSyncPlugin extends Plugin {
       configExcludes: this.config.configExcludes,
       ownPluginDir: this.manifest.dir ?? '',
     });
+  }
+
+  /**
+   * Some mobile adapters reject a leading slash for the vault root (or require
+   * one), so try both spellings before giving up on a folder listing.
+   */
+  private async listAdapterFolder(
+    adapter: DataAdapter,
+    folder: string,
+  ): Promise<{ files: string[]; folders: string[] } | null> {
+    const root = folder === '/' || folder === '';
+    const candidates = root ? ['/', ''] : [folder, '/' + folder];
+    for (const candidate of candidates) {
+      try {
+        return await adapter.list(candidate);
+      } catch {
+        // Try the other spelling.
+      }
+    }
+    return null;
   }
 
   async saveSettings(): Promise<void> {
@@ -217,6 +252,13 @@ export default class BetterSyncPlugin extends Plugin {
   private setStatus(mode: typeof this.statusMode, detail = ''): void {
     this.statusMode = mode;
     this.statusDetail = detail;
+    // Progress is only meaningful while a run is in flight; clear it otherwise.
+    if (mode !== 'syncing') this.progress = { done: 0, total: 0 };
+    this.refreshStatus();
+  }
+
+  private setProgress(done: number, total: number, file = ''): void {
+    this.progress = { done, total, file };
     this.refreshStatus();
   }
 
@@ -231,9 +273,18 @@ export default class BetterSyncPlugin extends Plugin {
 
   private refreshStatus(): void {
     const active = this.statusMode === 'syncing' || this.statusMode === 'queued';
+    const { done = 0, total = 0, file = '' } = this.progress ?? {};
+    const showProgress = this.statusMode === 'syncing' && total > 0;
+    const count = showProgress ? ` ${done}/${total}` : '';
+    const currentFile = showProgress && file ? ` · ${file}` : '';
+
     if (this.ribbonEl) {
       this.ribbonEl.classList.toggle('bettersync-syncing', active);
-      const label = active ? 'BetterSync: syncing…' : 'BetterSync: sync now';
+      const label = showProgress
+        ? `BetterSync: syncing ${done}/${total}${currentFile}`
+        : active
+          ? 'BetterSync: syncing…'
+          : 'BetterSync: sync now';
       this.ribbonEl.setAttribute('aria-label', label);
       this.ribbonEl.setAttribute('title', label);
     }
@@ -246,7 +297,7 @@ export default class BetterSyncPlugin extends Plugin {
         text = `BetterSync: queued${detail}`;
         break;
       case 'syncing':
-        text = `BetterSync: syncing${detail}`;
+        text = `BetterSync: syncing${count}${currentFile}${detail}`;
         break;
       case 'error':
         text = `BetterSync: error${detail}`;
@@ -254,9 +305,17 @@ export default class BetterSyncPlugin extends Plugin {
       default:
         text = `BetterSync: idle · last ${BetterSyncPlugin.ago(this.lastSyncAt)}`;
     }
-    this.statusEl.setText(text);
+    (this.statusTextEl ?? this.statusEl).setText(text);
     this.statusEl.classList.toggle('bettersync-status-active', active);
     this.statusEl.classList.toggle('bettersync-status-error', this.statusMode === 'error');
+
+    if (this.progressEl) {
+      this.progressEl.style.display = showProgress ? '' : 'none';
+      const bar = this.progressEl.firstElementChild as HTMLElement | null;
+      if (bar && showProgress) {
+        bar.style.width = `${Math.min(100, Math.round((done / total) * 100))}%`;
+      }
+    }
   }
 
   private statePath(name = 'state.json'): string {
@@ -329,6 +388,19 @@ export default class BetterSyncPlugin extends Plugin {
     return this.stateChain;
   }
 
+  /** Schedule the one startup sync. Later calls only shorten the delay. */
+  private scheduleStartupSync(delay: number): void {
+    if (this.startupSyncDone || !this.config.autoSync) return;
+    if (this.startupTimer !== null) clearTimeout(this.startupTimer);
+    if (this.statusMode === 'idle') this.setStatus('queued', 'starting…');
+    this.startupTimer = window.setTimeout(() => {
+      this.startupTimer = null;
+      if (this.startupSyncDone || !this.config.autoSync) return;
+      this.startupSyncDone = true;
+      this.enqueueSync(false);
+    }, delay);
+  }
+
   private scheduleSync(delay: number): void {
     if (!this.config.autoSync) return;
     if (this.statusMode === 'idle') this.setStatus('queued');
@@ -339,7 +411,8 @@ export default class BetterSyncPlugin extends Plugin {
     }, delay);
   }
 
-  private enqueueSync(manual: boolean): void {
+  /** Public so the settings tab can offer a manual sync button on mobile. */
+  enqueueSync(manual: boolean): void {
     if (this.running && manual) {
       this.scheduleSync(1000);
       return;
@@ -455,12 +528,8 @@ export default class BetterSyncPlugin extends Plugin {
     folder: string,
     addFile: (path: string, stat: { mtime: number; size: number }) => Promise<void>,
   ): Promise<void> {
-    let listing: { files: string[]; folders: string[] };
-    try {
-      listing = await adapter.list(folder);
-    } catch {
-      return;
-    }
+    const listing = await this.listAdapterFolder(adapter, folder);
+    if (!listing) return;
     for (const path of listing.files) {
       if (this.ignored(path)) continue;
       try {
@@ -551,12 +620,8 @@ export default class BetterSyncPlugin extends Plugin {
     const bases = new Set<string>();
 
     const collect = async (folder: string): Promise<void> => {
-      let listing: { files: string[]; folders: string[] };
-      try {
-        listing = await adapter.list(folder);
-      } catch {
-        return;
-      }
+      const listing = await this.listAdapterFolder(adapter, folder);
+      if (!listing) return;
       for (const file of listing.files) {
         if (!file.endsWith('.bettersync-tmp')) continue;
         const base = file.slice(0, -'.bettersync-tmp'.length).replace(/\.(new|old)$/, '');
@@ -846,6 +911,9 @@ export default class BetterSyncPlugin extends Plugin {
   /** `injectedClient` lets adapter tests drive a whole sync without HTTP. */
   private async runSync(manual: boolean, injectedClient?: DropboxClient): Promise<void> {
     if (!this.config.token) {
+      // Always leave a visible trace: mobile users may not see a transient Notice
+      // and repeated auto syncs must not silently do nothing forever.
+      this.setStatus('error', 'add a Dropbox token in settings');
       if (manual || !this.authWarned) {
         this.notify('BetterSync: add your Dropbox access token in settings.', true);
         this.authWarned = true;
@@ -969,7 +1037,9 @@ export default class BetterSyncPlugin extends Plugin {
         return false;
       };
 
-      for (const action of actions) {
+      for (let index = 0; index < actions.length; index++) {
+        const action = actions[index];
+        this.setProgress(index, actions.length, action.key);
         try {
           const result = await this.executeAction(client, action);
           this.applyAction(action, result);
@@ -1000,6 +1070,8 @@ export default class BetterSyncPlugin extends Plugin {
           // Auth failures and conflicts keep their existing whole-run behaviour.
           if (mustAbort(error)) throw error;
           recordFailure(error, action.key);
+        } finally {
+          this.setProgress(index + 1, actions.length, actions[index + 1]?.key ?? '');
         }
       }
 
@@ -1053,7 +1125,9 @@ export default class BetterSyncPlugin extends Plugin {
       } else if (error instanceof DropboxError && error.conflict) {
         this.notify('BetterSync: remote changed unexpectedly. Refreshing the file list and retrying.', true);
       } else {
-        this.notify(`BetterSync sync failed: ${message}`, manual);
+        // Auto sync failures must be visible too; otherwise mobile users just see
+        // a status bar that never changes and have no idea why.
+        this.notify(`BetterSync sync failed: ${message}`, true);
       }
       if (error instanceof DropboxError && error.conflict) {
         // The cached remote view missed a file. Force a full listing before retrying.
@@ -1080,6 +1154,13 @@ class BetterSyncSettingTab extends PluginSettingTab {
     containerEl.createEl('h2', { text: 'BetterSync (Dropbox)' });
 
     new Setting(containerEl)
+      .setName('Sync now')
+      .setDesc('Start a sync immediately. Handy on mobile, where the command palette is less convenient.')
+      .addButton((button) => {
+        button.setButtonText('Sync now').onClick(() => this.plugin.enqueueSync(true));
+      });
+
+    new Setting(containerEl)
       .setName('Dropbox access token')
       .setDesc('Token from a Dropbox app with App Folder access. The token stays in this vault.')
       .addText((text) => {
@@ -1088,6 +1169,7 @@ class BetterSyncSettingTab extends PluginSettingTab {
           .setValue(this.plugin.config.token)
           .onChange(async (value) => {
             this.plugin.config.token = value.trim();
+            this.plugin.authWarned = false;
             await this.plugin.saveSettings();
           });
       });
@@ -1113,11 +1195,12 @@ class BetterSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Auto sync')
-      .setDesc('Sync 5 seconds after startup and ~1 second after each local change.')
+      .setDesc('Sync shortly after startup and ~1 second after each local change.')
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.config.autoSync).onChange(async (value) => {
           this.plugin.config.autoSync = value;
           await this.plugin.saveSettings();
+          if (value) this.plugin.enqueueSync(false);
         });
       });
 

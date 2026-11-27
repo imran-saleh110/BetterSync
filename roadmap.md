@@ -421,8 +421,11 @@ documented.
 
 ## P3 — Optional features
 
-- [ ] a visible slider to show syncing state
-- [ ] Mobile-specific testing (adapter rename semantics, memory limits).
+- [x] a visible progress bar in the status bar showing `n/total` and the current
+      file, so syncing state is visible on desktop and mobile.
+- [ ] Mobile-specific testing (adapter rename semantics, memory limits). Added
+      fake-adapter coverage for root-list variants, startup scheduling and silent
+      failures; still needs on-device verification.
 
 ---
 
