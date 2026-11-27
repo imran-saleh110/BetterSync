@@ -107,6 +107,41 @@ test('local deletion after a remote edit deletes the remote file', () => {
   assert.equal(actions[0].type, 'deleteRemote');
 });
 
+test('a deletion while Obsidian was closed keeps a newer remote edit', () => {
+  const state = baseState();
+  state.files['a.md'] = { hash: 'h1', rev: 'r1', modified: 1000, localPath: 'a.md' };
+  // No pendingDeletes entry: the file was deleted while the app was closed.
+  const actions = planSync(new Map(), remote(remoteFile('r2', 'h2', 3000)), state);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, 'download');
+});
+
+test('a deletion while Obsidian was closed still removes an unchanged remote', () => {
+  const state = baseState();
+  state.files['a.md'] = { hash: 'h1', rev: 'r1', modified: 1000, localPath: 'a.md' };
+  const actions = planSync(new Map(), remote(remoteFile('r1', 'h1', 1000)), state);
+  assert.equal(actions[0].type, 'deleteRemote');
+});
+
+test('a rev-only remote change does not count as a newer edit', () => {
+  const state = baseState();
+  state.files['a.md'] = { hash: 'h1', rev: 'r1', modified: 1000, localPath: 'a.md' };
+  const actions = planSync(new Map(), remote(remoteFile('r2', 'h1', 1000)), state);
+  assert.equal(actions[0].type, 'deleteRemote');
+});
+
+test('deleteRemote carries the planner decision threshold', () => {
+  const state = baseState();
+  state.files['a.md'] = { hash: 'h1', rev: 'r1', modified: 1000, localPath: 'a.md' };
+  const [unknown] = planSync(new Map(), remote(remoteFile('r1', 'h1', 1000)), state);
+  assert.equal(unknown.knownDeleteTime, null);
+  assert.equal(unknown.lastSyncedModified, 1000);
+
+  state.pendingDeletes['a.md'] = 2500;
+  const [known] = planSync(new Map(), remote(remoteFile('r1', 'h1', 1000)), state);
+  assert.equal(known.knownDeleteTime, 2500);
+});
+
 test('path helpers and header-safe JSON', () => {
   assert.equal(toRemotePath('Folder/নোট.md', '/obsync'), '/obsync/Folder/নোট.md');
   assert.equal(fromRemotePath('/obsync/folder/নোট.md', '/obsync'), 'folder/নোট.md');

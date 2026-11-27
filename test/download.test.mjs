@@ -12,7 +12,7 @@ await Promise.all([
     logLevel: 'silent',
   }),
   build({
-    entryPoints: ['src/main.ts'],
+    entryPoints: ['test/plugin-entry.mjs'],
     outfile: 'test/.build/main-plugin.js',
     format: 'esm',
     platform: 'node',
@@ -22,7 +22,7 @@ await Promise.all([
   }),
 ]);
 
-const { default: ObsyncPlugin } = await import('./.build/main-plugin.js');
+const { DropboxError, ObsyncPlugin } = await import('./.build/main-plugin.js');
 const { contentHash } = await import('./.build/util-main.js');
 
 const bytes = (text) => {
@@ -30,7 +30,7 @@ const bytes = (text) => {
   return encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
 };
 
-function makeAdapter(files) {
+function makeAdapter(files, hooks = {}) {
   const mtimes = {};
   return {
     async exists(path) {
@@ -49,6 +49,7 @@ function makeAdapter(files) {
     },
     async mkdir() {},
     async rename(from, to) {
+      if (hooks.failRename?.(from, to)) throw new Error('injected rename failure');
       // Obsidian's adapter refuses to overwrite an existing destination.
       if (Object.hasOwn(files, to)) throw new Error('Destination file already exists!');
       files[to] = files[from];
@@ -57,13 +58,23 @@ function makeAdapter(files) {
     async remove(path) {
       delete files[path];
     },
+    async list(folder) {
+      const prefix = folder === '/' || folder === '' ? '' : folder.replace(/^\/+/, '') + '/';
+      const relative = Object.keys(files)
+        .filter((path) => path.startsWith(prefix))
+        .map((path) => path.slice(prefix.length));
+      return {
+        files: relative.filter((path) => !path.includes('/')),
+        folders: [...new Set(relative.filter((path) => path.includes('/')).map((path) => path.split('/')[0]))],
+      };
+    },
   };
 }
 
-function setup(initial) {
+function setup(initial, hooks) {
   const files = { ...initial };
   const plugin = Object.create(ObsyncPlugin.prototype);
-  plugin.app = { vault: { adapter: makeAdapter(files) } };
+  plugin.app = { vault: { adapter: makeAdapter(files, hooks) } };
   plugin.state = {
     version: 1,
     files: {},
@@ -71,7 +82,15 @@ function setup(initial) {
     pendingDeletes: {},
     dirty: {},
   };
-  plugin.config = { remoteRoot: '/obsync', syncConfig: false, configExcludes: [] };
+  plugin.config = {
+    remoteRoot: '/obsync',
+    syncConfig: false,
+    configExcludes: [],
+    autoSync: false,
+  };
+  plugin.manifest = { dir: '.obsidian/plugins/BetterSync' };
+  plugin.suppressedWrites = new Map();
+  plugin.persistState = async () => {};
   return { plugin, files };
 }
 
@@ -130,4 +149,104 @@ test('an unchanged local file is replaced by the download', async () => {
   assert.equal(new TextDecoder().decode(files['a.md']), 'remote version');
   assert.equal(result.remotePath, '/obsync/a.md');
   assert.equal(await contentHash(files['a.md']), remoteHash);
+});
+
+test('vault events from our own write do not become phantom deletes', async () => {
+  const original = bytes('synced version');
+  const { plugin, files } = setup({ 'a.md': original });
+  await plugin.writeLocal('a.md', remoteData, remoteHash, 2000);
+
+  // Obsidian's watcher can deliver these after writeLocal has returned.
+  plugin.onDelete({ path: 'a.md' });
+  plugin.onLocalChange({ path: 'a.md' });
+
+  assert.deepEqual(plugin.state.pendingDeletes, {});
+  assert.deepEqual(plugin.state.dirty, {});
+  assert.equal(new TextDecoder().decode(files['a.md']), 'remote version');
+});
+
+test('a real delete after the suppression window is recorded', async () => {
+  const { plugin } = setup({});
+  plugin.suppressWrite(['a.md']);
+  plugin.suppressedWrites.set('a.md', Date.now() - 20_000);
+  plugin.onDelete({ path: 'a.md' });
+  assert.equal(Object.hasOwn(plugin.state.pendingDeletes, 'a.md'), true);
+});
+
+test('a failed replacement restores the original file', async () => {
+  const original = bytes('original local content');
+  const { plugin, files } = setup(
+    { 'a.md': original },
+    { failRename: (from) => from.endsWith('.new.obsync-tmp') },
+  );
+
+  await assert.rejects(() => plugin.writeLocal('a.md', remoteData, remoteHash, 2000));
+
+  assert.equal(new TextDecoder().decode(files['a.md']), 'original local content');
+  assert.equal(Object.hasOwn(files, 'a.md.old.obsync-tmp'), false);
+});
+
+test('startup recovery restores a file whose replacement was interrupted', async () => {
+  const original = bytes('original local content');
+  const { plugin, files } = setup({
+    'a.md.old.obsync-tmp': original,
+    'a.md.new.obsync-tmp': remoteData,
+  });
+
+  await plugin.recoverInterruptedWrites();
+
+  assert.equal(new TextDecoder().decode(files['a.md']), 'original local content');
+  assert.equal(Object.hasOwn(files, 'a.md.old.obsync-tmp'), false);
+  assert.equal(Object.hasOwn(files, 'a.md.new.obsync-tmp'), false);
+});
+
+test('startup recovery discards an unverified temp instead of restoring it', async () => {
+  const { plugin, files } = setup({ 'a.md.new.obsync-tmp': remoteData });
+
+  await plugin.recoverInterruptedWrites();
+
+  assert.equal(Object.hasOwn(files, 'a.md'), false);
+  assert.equal(Object.hasOwn(files, 'a.md.new.obsync-tmp'), false);
+});
+
+function conflictClient() {
+  let calls = 0;
+  return {
+    async delete() {
+      calls += 1;
+      if (calls === 1) throw new DropboxError('conflict', 409, 'conflict');
+      return undefined;
+    },
+    async getMetadata() {
+      return {
+        remotePath: '/obsync/a.md',
+        path: 'a.md',
+        rev: 'r3',
+        hash: remoteHash,
+        modified: 3000,
+      };
+    },
+  };
+}
+
+const deleteAction = (knownDeleteTime, lastSyncedModified = 1000) => ({
+  type: 'deleteRemote',
+  key: 'a.md',
+  remotePath: '/obsync/a.md',
+  rev: 'r1',
+  knownDeleteTime,
+  lastSyncedModified,
+});
+
+test('a delete conflict never removes a newer remote edit with unknown delete time', async () => {
+  const { plugin } = setup({});
+  await assert.rejects(
+    () => plugin.executeAction(conflictClient(), deleteAction(null)),
+    (error) => error.constructor.name === 'RemoteWinsError',
+  );
+});
+
+test('a delete conflict still uses an exact known deletion time', async () => {
+  const { plugin } = setup({});
+  await plugin.executeAction(conflictClient(), deleteAction(4000));
 });

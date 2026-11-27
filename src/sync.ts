@@ -28,7 +28,6 @@ export function planSync(
   local: Map<string, LocalFile>,
   remote: Map<string, RemoteFile>,
   state: SyncState,
-  now = Date.now(),
 ): Action[] {
   const actions: Action[] = [];
   const keys = new Set([
@@ -92,10 +91,16 @@ export function planSync(
           key,
           remotePath: remoteFile.remotePath,
           rev: remoteFile.rev,
+          knownDeleteTime: deletedAt ?? prev.deletedAt ?? null,
+          lastSyncedModified: prev.modified,
         });
       } else {
-        const localDeleteTime = deletedAt ?? prev.deletedAt ?? now;
-        if (remoteFile.modified > localDeleteTime) {
+        const knownDeleteTime = deletedAt ?? prev.deletedAt;
+        // With Obsidian closed there is no deletion timestamp. Compare the remote
+        // edit against the last synced remote time instead: if it changed since
+        // we last saw it, it is a newer edit and must not be deleted.
+        const earlierThan = knownDeleteTime ?? prev.modified;
+        if (remoteFile.modified > earlierThan) {
           actions.push({ type: 'download', key, remote: remoteFile, localHash: null });
         } else {
           actions.push({
@@ -103,6 +108,8 @@ export function planSync(
             key,
             remotePath: remoteFile.remotePath,
             rev: remoteFile.rev,
+            knownDeleteTime: knownDeleteTime ?? null,
+            lastSyncedModified: prev.modified,
           });
         }
       }

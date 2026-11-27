@@ -34,8 +34,15 @@ These were fixed during the initial audit and are the baseline for the rest of t
 - [x] `Obsync: Reset sync state` command.
 - [x] `.obsidian/` config sync (toggle, per-path exclusions, own plugin folder and
       `workspace.json`/cache excluded by default).
-- [x] 23 unit/adapter tests for `planSync`, `util`, ignore rules and download
-      safety pass; `npm run build` passes.
+- [x] **P0 #2 — local replacements are crash-safe and their vault events are
+      suppressed.** Writes go through a backup file, plugin-generated delete/modify
+      events are ignored, and leftover `.obsync-tmp` files are recovered at startup.
+- [x] **P0 #3 — an unknown local deletion time no longer beats a newer remote
+      edit.** `deleteRemote` actions carry both a known deletion timestamp and the
+      last synced remote time; the planner and the execution-time conflict check use
+      the same threshold.
+- [x] 34 unit/adapter tests covering `planSync`, `util`, ignore rules, download
+      safety, crash recovery and deletion-time decisions pass; `npm run build` passes.
 - [x] **P0 #1 — downloads no longer overwrite a concurrent local edit, delete, or
       create.** Each download remembers the local hash it was planned against,
       re-hashes the file right before writing, and skips (forcing a full re-list on
@@ -79,6 +86,16 @@ change, and a skipped download is retried by the next sync.
 
 ### 2. Make the local file replacement crash-safe and event-safe
 
+> **Status: done (2026-11-27).** `writeLocal()` now writes `path.new.obsync-tmp`,
+> moves the original to `path.old.obsync-tmp` (instead of deleting it), renames the
+> temp into place, verifies, and removes the backup. On failure the original is
+> restored. `suppressWrite()` / `isSuppressed()` keep the plugin's own watcher
+> events from becoming `dirty` / `pendingDeletes` entries (10 s window; content is
+> still re-hashed by `scanLocal`, so real edits are never hidden).
+> `recoverInterruptedWrites()` runs on startup: a live file makes temps stale and
+> they are removed; a missing file is restored from a verified backup, while a bare
+> `.new.` temp is discarded rather than trusted. Covered by five adapter tests.
+
 **Why:** `writeLocal()` removes the existing destination before renaming the verified
 temp file. That fires a vault `delete`, which records `pendingDeletes[key]`. If the
 sync crashes or the rename fails between remove and rename, the next sync can treat
@@ -102,6 +119,15 @@ delete or a missing local file.
 ---
 
 ### 3. Handle "local deletion time unknown" without deleting a newer remote edit
+
+> **Status: done (2026-11-27).** When there is no `pendingDeletes` / `deletedAt`
+> entry, `planSync` compares `remoteFile.modified` with `prev.modified` instead of
+> `Date.now()`, so a remote edit made while Obsidian was closed wins and is
+> downloaded rather than deleted. Exact timestamps still take precedence. The
+> planner passes `knownDeleteTime` and `lastSyncedModified` on every `deleteRemote`
+> action, and the 409-conflict path in `executeAction` uses the same threshold
+> instead of inventing `Date.now()`. Covered by four planner tests and two
+> adapter-level execution tests.
 
 **Why:** in `planSync` (`src/sync.ts`), when there is no `pendingDeletes` entry and no
 `deletedAt`, `localDeleteTime` becomes `now`. A file deleted while Obsidian was closed

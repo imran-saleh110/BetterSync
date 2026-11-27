@@ -73,10 +73,13 @@ export default class ObsyncPlugin extends Plugin {
   private statusDetail = '';
   private lastSyncAt = 0;
   private ensuredRoot = '';
+  /** Paths written by us recently; their vault events are not user changes. */
+  private suppressedWrites = new Map<string, number>();
 
   async onload(): Promise<void> {
     await this.loadSettings();
     await this.loadState();
+    await this.recoverInterruptedWrites();
 
     this.addSettingTab(new ObsyncSettingTab(this.app, this));
     this.addCommand({
@@ -329,11 +332,29 @@ export default class ObsyncPlugin extends Plugin {
     this.syncChain = this.syncChain.catch(() => undefined).then(() => this.runSync(manual));
   }
 
+  /** Ignore vault events caused by our own writes (they arrive via the file watcher). */
+  private suppressWrite(paths: string[]): void {
+    const at = Date.now();
+    for (const path of paths) this.suppressedWrites.set(keyOf(path), at);
+  }
+
+  private isSuppressed(path: string): boolean {
+    const key = keyOf(path);
+    const at = this.suppressedWrites.get(key);
+    if (!at) return false;
+    // Watchers can deliver an event a few seconds after the write completed.
+    if (Date.now() - at > 10_000) {
+      this.suppressedWrites.delete(key);
+      return false;
+    }
+    return true;
+  }
+
   private onLocalChange(file: TAbstractFile): void {
     // Folders are not synced (Dropbox folders are created on demand), and marking
     // them dirty would leave entries that never match a file action.
     if (file instanceof TFolder) return;
-    if (this.ignored(file.path)) return;
+    if (this.ignored(file.path) || this.isSuppressed(file.path)) return;
     this.state.dirty[keyOf(file.path)] = Date.now();
     void this.persistState();
     this.scheduleSync(1200);
@@ -341,7 +362,7 @@ export default class ObsyncPlugin extends Plugin {
 
   private onDelete(file: TAbstractFile): void {
     if (file instanceof TFolder) return;
-    if (this.ignored(file.path)) return;
+    if (this.ignored(file.path) || this.isSuppressed(file.path)) return;
     const key = keyOf(file.path);
     this.state.pendingDeletes[key] = Date.now();
     delete this.state.dirty[key];
@@ -351,6 +372,7 @@ export default class ObsyncPlugin extends Plugin {
 
   private onRename(file: TAbstractFile, oldPath: string): void {
     if (this.ignored(oldPath) && this.ignored(file.path)) return;
+    if (this.isSuppressed(oldPath) && this.isSuppressed(file.path)) return;
 
     if (file instanceof TFolder) {
       const oldPrefix = keyOf(oldPath) + '/';
@@ -462,22 +484,123 @@ export default class ObsyncPlugin extends Plugin {
       }
     }
 
-    const tmp = path + '.obsync-tmp';
-    await adapter.writeBinary(tmp, data, { mtime });
-    const writtenHash = await contentHash(await adapter.readBinary(tmp));
+    const fresh = path + '.new.obsync-tmp';
+    const backup = path + '.old.obsync-tmp';
+    const legacy = path + '.obsync-tmp';
+    this.suppressWrite([path, fresh, backup, legacy]);
+    await this.removeIfExists(legacy);
+
+    await adapter.writeBinary(fresh, data, { mtime });
+    const writtenHash = await contentHash(await adapter.readBinary(fresh));
     if (writtenHash !== hash) throw new Error(`Write verification failed for ${path}`);
 
+    const hadOriginal = await adapter.exists(path);
+    if (hadOriginal) {
+      await this.removeIfExists(backup);
+      // Move the original aside rather than deleting it. If the replacement
+      // fails (or we crash), the original can still be restored.
+      await adapter.rename(path, backup);
+    }
+
     try {
-      await adapter.rename(tmp, path);
+      await adapter.rename(fresh, path);
     } catch (error) {
-      // Obsidian's adapter.rename() refuses to overwrite an existing destination.
-      if (!(await adapter.exists(path))) throw error;
-      await adapter.remove(path);
-      await adapter.rename(tmp, path);
+      if (hadOriginal && (await adapter.exists(backup)) && !(await adapter.exists(path))) {
+        await adapter.rename(backup, path);
+      }
+      throw error;
     }
 
     const finalHash = await contentHash(await adapter.readBinary(path));
-    if (finalHash !== hash) throw new Error(`Final verification failed for ${path}`);
+    if (finalHash !== hash) {
+      if (hadOriginal && (await adapter.exists(backup))) {
+        await this.removeIfExists(path);
+        await adapter.rename(backup, path);
+      }
+      throw new Error(`Final verification failed for ${path}`);
+    }
+    await this.removeIfExists(backup);
+  }
+
+  private async removeIfExists(path: string): Promise<void> {
+    try {
+      if (await this.app.vault.adapter.exists(path)) await this.app.vault.adapter.remove(path);
+    } catch {
+      // best effort; leftover temp files are cleaned up at startup
+    }
+  }
+
+  /** Restore or discard temp files left behind by an interrupted write. */
+  private async recoverInterruptedWrites(): Promise<void> {
+    const adapter = this.app.vault.adapter;
+    const bases = new Set<string>();
+
+    const collect = async (folder: string): Promise<void> => {
+      let listing: { files: string[]; folders: string[] };
+      try {
+        listing = await adapter.list(folder);
+      } catch {
+        return;
+      }
+      for (const file of listing.files) {
+        if (!file.endsWith('.obsync-tmp')) continue;
+        const base = file.slice(0, -'.obsync-tmp'.length).replace(/\.(new|old)$/, '');
+        if (base) bases.add(base);
+      }
+      for (const child of listing.folders) {
+        const normalized = cleanRelPath(child).replace(/\/+$/, '');
+        if (this.ignored(normalized)) continue;
+        await collect(normalized);
+      }
+    };
+
+    await collect('/');
+
+    const exists = async (path: string): Promise<boolean> => {
+      try {
+        return await adapter.exists(path);
+      } catch {
+        return false;
+      }
+    };
+
+    for (const base of bases) {
+      const fresh = base + '.new.obsync-tmp';
+      const backup = base + '.old.obsync-tmp';
+      const legacy = base + '.obsync-tmp';
+
+      if (await exists(base)) {
+        // The replacement completed; any temp file is stale.
+        await this.removeIfExists(fresh);
+        await this.removeIfExists(backup);
+        await this.removeIfExists(legacy);
+        continue;
+      }
+
+      // No live file: restore the previous content if we have a verified copy.
+      // A bare `fresh` temp may be a partial write, so discard it and let the
+      // next sync download the file again instead of restoring unverified bytes.
+      const source = (await exists(backup)) ? backup : (await exists(legacy)) ? legacy : null;
+      if (!source || this.ignored(base)) {
+        await this.removeIfExists(fresh);
+        await this.removeIfExists(legacy);
+        await this.removeIfExists(backup);
+        continue;
+      }
+      try {
+        const data = await adapter.readBinary(source);
+        let mtime = Date.now();
+        try {
+          mtime = (await adapter.stat(source))?.mtime ?? mtime;
+        } catch {
+          // keep the current time
+        }
+        await this.writeLocal(base, data, await contentHash(data), mtime);
+      } catch (error) {
+        // Leave the backup in place so the next launch can try again.
+        console.warn('Obsync: could not recover', base, error);
+      }
+    }
   }
 
   private async processMoves(
@@ -593,11 +716,10 @@ export default class ObsyncPlugin extends Plugin {
           // Another device changed this file; re-check before deleting anything.
           const actual = await client.getMetadata(action.remotePath, this.config.remoteRoot);
           if (!actual) return undefined; // already gone
-          const deletedAt =
-            this.state.pendingDeletes[action.key] ??
-            this.state.files[action.key]?.deletedAt ??
-            Date.now();
-          if (actual.modified > deletedAt) throw new RemoteWinsError(actual);
+          // Use the same threshold the planner used, not Date.now(): an unknown
+          // deletion time must not beat a remote edit made while we were offline.
+          const earlierThan = action.knownDeleteTime ?? action.lastSyncedModified;
+          if (actual.modified > earlierThan) throw new RemoteWinsError(actual);
           await client.delete(actual.remotePath, actual.rev);
         }
         return undefined;

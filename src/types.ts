@@ -76,7 +76,16 @@ export type Action =
       /** Local hash when the download was planned; null if the file did not exist. */
       localHash: string | null;
     }
-  | { type: 'deleteRemote'; key: string; remotePath: string; rev: string }
+  | {
+      type: 'deleteRemote';
+      key: string;
+      remotePath: string;
+      rev: string;
+      /** Known deletion timestamp, or null when Obsidian was closed at delete time. */
+      knownDeleteTime: number | null;
+      /** Remote modified time at the last sync; used when the delete time is unknown. */
+      lastSyncedModified: number;
+    }
   | { type: 'deleteLocal'; key: string; localPath: string; hash: string }
   | { type: 'tombstone'; key: string; prev: StateRecord };
 
