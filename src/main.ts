@@ -51,6 +51,21 @@ class RemoteWinsError extends Error {
   }
 }
 
+/** Dropbox accepts at most 150 MB per files/upload or files/download request. */
+const MAX_SINGLE_REQUEST_BYTES = 150 * 1024 * 1024;
+
+class LargeFileError extends Error {
+  constructor(readonly path: string, readonly size: number) {
+    const mb = (size / (1024 * 1024)).toFixed(1);
+    super(`Obsync: skipped ${path} (${mb} MB) because it exceeds Dropbox's 150 MB single-request limit`);
+    this.name = 'LargeFileError';
+  }
+}
+
+function checkSingleRequestSize(path: string, size: number): void {
+  if (size > MAX_SINGLE_REQUEST_BYTES) throw new LargeFileError(path, size);
+}
+
 interface ActionResult {
   rev?: string;
   localSize?: number;
@@ -647,8 +662,19 @@ export default class ObsyncPlugin extends Plugin {
   private async executeAction(client: DropboxClient, action: Action): Promise<ActionResult | undefined> {
     switch (action.type) {
       case 'upload': {
+        const adapter = this.app.vault.adapter;
+        // Check the size before reading/hashing: an oversized file cannot be
+        // uploaded in one request, and upload sessions are not supported here.
+        try {
+          const stat = await adapter.stat(action.localPath);
+          if (stat) checkSingleRequestSize(action.localPath, stat.size);
+        } catch (error) {
+          if (error instanceof LargeFileError) throw error;
+          // Some adapters have no stat(); readLocal below still sees the real size.
+        }
         const current = await this.readLocal(action.localPath);
         if (current.hash !== action.hash) throw new SkipAction();
+        checkSingleRequestSize(action.localPath, current.data.byteLength);
         const remotePath = toRemotePath(action.localPath, this.config.remoteRoot);
         let uploaded: any;
         try {
@@ -692,7 +718,10 @@ export default class ObsyncPlugin extends Plugin {
         };
       }
       case 'download': {
-        const { data } = await client.download(action.remote.remotePath);
+        const { data, meta } = await client.download(action.remote.remotePath);
+        const size = Number(meta?.size ?? data.byteLength);
+        checkSingleRequestSize(action.remote.path, size);
+        checkSingleRequestSize(action.remote.path, data.byteLength);
         const hash = await contentHash(data);
         if (action.remote.hash && hash !== action.remote.hash) {
           throw new Error(`Downloaded content is corrupt: ${action.remote.path}`);
@@ -814,7 +843,8 @@ export default class ObsyncPlugin extends Plugin {
     return visible;
   }
 
-  private async runSync(manual: boolean): Promise<void> {
+  /** `injectedClient` lets adapter tests drive a whole sync without HTTP. */
+  private async runSync(manual: boolean, injectedClient?: DropboxClient): Promise<void> {
     if (!this.config.token) {
       if (manual || !this.authWarned) {
         this.notify('Obsync: add your Dropbox access token in settings.', true);
@@ -825,7 +855,7 @@ export default class ObsyncPlugin extends Plugin {
 
     this.running = true;
     this.setStatus('syncing', 'starting…');
-    const client = new DropboxClient(this.config.token);
+    const client = injectedClient ?? new DropboxClient(this.config.token);
     const root = this.config.remoteRoot;
     const now = Date.now();
 
@@ -904,20 +934,48 @@ export default class ObsyncPlugin extends Plugin {
         actions.length ? `${actions.length} change${actions.length === 1 ? '' : 's'}` : 'up to date',
       );
 
-      let remoteViewStale = false;
+      // Any action we could not apply makes the delta cursor unsafe to keep:
+      // the file stays dirty and must be re-planned from a full listing.
+      let incomplete = false;
+      // Only a concurrent local change is worth an automatic short retry;
+      // permanently rejected files would loop forever otherwise.
+      let retrySoon = false;
+      const failedFiles: string[] = [];
+      const largeFiles: string[] = [];
+      const recordFailure = (error: unknown, key: string): void => {
+        failedFiles.push(key);
+        console.error(`Obsync: failed to sync ${key}`, error);
+        incomplete = true;
+      };
+      const recordLargeFile = (error: LargeFileError): void => {
+        largeFiles.push(error.path);
+        console.warn(error.message);
+        incomplete = true;
+      };
+      const mustAbort = (error: unknown): boolean =>
+        error instanceof DropboxError && (error.auth || error.conflict);
+      /** Deliberate skips are not failed files, but they still invalidate the view. */
+      const handleSkip = (error: unknown, download: boolean): boolean => {
+        if (error instanceof SkipAction) {
+          incomplete = true;
+          // A skipped download consumed a remote delta it did not apply.
+          if (download) retrySoon = true;
+          return true;
+        }
+        if (error instanceof LargeFileError) {
+          recordLargeFile(error);
+          return true;
+        }
+        return false;
+      };
+
       for (const action of actions) {
         try {
           const result = await this.executeAction(client, action);
           this.applyAction(action, result);
           await this.persistState();
         } catch (error) {
-          if (error instanceof SkipAction) {
-            // The plan was based on a file that has since changed. A skipped
-            // download also means this run consumed a remote delta it did not
-            // apply, so the next run must re-list instead of using the cursor.
-            if (action.type === 'download') remoteViewStale = true;
-            continue;
-          }
+          if (handleSkip(error, action.type === 'download')) continue;
           if (error instanceof RemoteWinsError) {
             // The file already in Dropbox is newer: keep it locally too, but
             // only if the local file still matches what we planned around.
@@ -932,19 +990,20 @@ export default class ObsyncPlugin extends Plugin {
               this.applyAction(download, result);
               await this.persistState();
             } catch (retry) {
-              if (retry instanceof SkipAction) {
-                remoteViewStale = true;
-                continue;
-              }
-              throw retry;
+              if (handleSkip(retry, true)) continue;
+              // Auth/409 errors keep their whole-run handling below.
+              if (mustAbort(retry)) throw retry;
+              recordFailure(retry, action.key);
             }
             continue;
           }
-          throw error;
+          // Auth failures and conflicts keep their existing whole-run behaviour.
+          if (mustAbort(error)) throw error;
+          recordFailure(error, action.key);
         }
       }
 
-      if (remoteViewStale) {
+      if (incomplete) {
         // Do not keep a cursor that skips over changes we refused to apply.
         this.state.cursor = '';
         this.state.lastFullList = 0;
@@ -958,16 +1017,28 @@ export default class ObsyncPlugin extends Plugin {
       this.lastSyncAt = this.state.lastSyncAt;
       pruneTombstones(this.state);
       await this.persistState();
-      this.setStatus('idle');
-      if (remoteViewStale) {
+
+      const details: string[] = [];
+      if (failedFiles.length) {
+        const plural = failedFiles.length === 1 ? '' : 's';
+        details.push(`${failedFiles.length} file${plural} failed (see console)`);
+      }
+      if (largeFiles.length) {
+        const plural = largeFiles.length === 1 ? '' : 's';
+        details.push(`${largeFiles.length} file${plural} over 150 MB skipped (see console)`);
+      }
+      if (retrySoon && !details.length) details.push('a file changed during sync; retrying');
+      this.setStatus(failedFiles.length ? 'error' : 'idle', details.join(' · '));
+      if (details.length) this.notify(`Obsync: ${details.join(' · ')}.`, true);
+      if (retrySoon) {
         this.scheduleSync(1500);
-        if (manual) {
+        if (manual && !failedFiles.length && !largeFiles.length) {
           this.notify(
             'Obsync: a file changed while it was downloading and was left untouched. Retrying.',
             true,
           );
         }
-      } else if (manual) {
+      } else if (manual && !details.length) {
         this.notify(`Obsync: synced ${actions.length} change(s).`, true);
       }
     } catch (error) {

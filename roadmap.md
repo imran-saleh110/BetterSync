@@ -41,8 +41,13 @@ These were fixed during the initial audit and are the baseline for the rest of t
       edit.** `deleteRemote` actions carry both a known deletion timestamp and the
       last synced remote time; the planner and the execution-time conflict check use
       the same threshold.
-- [x] 34 unit/adapter tests covering `planSync`, `util`, ignore rules, download
-      safety, crash recovery and deletion-time decisions pass; `npm run build` passes.
+- [x] **P0 #4 — a bad file no longer wedges the sync.** Per-action errors are
+      isolated and reported, the cursor is invalidated so failures are re-planned,
+      and files over Dropbox's 150 MB single-request limit are skipped with a
+      visible warning instead of blocking later files.
+- [x] 38 unit/adapter tests covering `planSync`, `util`, ignore rules, download
+      safety, crash recovery, deletion-time decisions and per-file failure
+      isolation pass; `npm run build` passes.
 - [x] **P0 #1 — downloads no longer overwrite a concurrent local edit, delete, or
       create.** Each download remembers the local hash it was planned against,
       re-hashes the file right before writing, and skips (forcing a full re-list on
@@ -151,6 +156,16 @@ edit.
 ---
 
 ### 4. Isolate per-file failures so one bad file cannot wedge the whole sync
+
+> **Status: done (2026-11-27).** `runSync()` now catches each action's errors
+> (except auth failures and 409 conflicts, which keep their whole-run handling),
+> logs and counts them, and continues with the remaining actions. Any unapplied
+> action clears the Dropbox cursor / `lastFullList`, so the next run re-lists
+> and re-plans the failed file from scratch. The status bar and a notice show
+> `N files failed (see console)`. Uploads and downloads over Dropbox's 150 MB
+> single-request limit are skipped with an explicit warning (path and size in
+> the console) instead of wedging the run. Covered by four adapter-level tests
+> in `test/isolation.test.mjs`.
 
 **Why:** the action loop rethrows any non-conflict error and only advances the cursor
 after every action succeeds. A permanently rejected file — most importantly **any file
