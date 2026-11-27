@@ -15,7 +15,7 @@ import {
   emptyState,
   type Action,
   type LocalFile,
-  type ObsyncSettings,
+  type BetterSyncSettings,
   type RemoteFile,
   type SyncState,
 } from './types';
@@ -29,9 +29,9 @@ import {
   toRemotePath,
 } from './util';
 
-const DEFAULT_SETTINGS: ObsyncSettings = {
+const DEFAULT_SETTINGS: BetterSyncSettings = {
   token: '',
-  remoteRoot: '/obsync',
+  remoteRoot: '/bettersync',
   autoSync: true,
   syncConfig: true,
   // Device-specific / regenerated files that should not follow the vault around.
@@ -57,7 +57,7 @@ const MAX_SINGLE_REQUEST_BYTES = 150 * 1024 * 1024;
 class LargeFileError extends Error {
   constructor(readonly path: string, readonly size: number) {
     const mb = (size / (1024 * 1024)).toFixed(1);
-    super(`Obsync: skipped ${path} (${mb} MB) because it exceeds Dropbox's 150 MB single-request limit`);
+    super(`BetterSync: skipped ${path} (${mb} MB) because it exceeds Dropbox's 150 MB single-request limit`);
     this.name = 'LargeFileError';
   }
 }
@@ -72,8 +72,8 @@ interface ActionResult {
   remotePath?: string;
 }
 
-export default class ObsyncPlugin extends Plugin {
-  config: ObsyncSettings = { ...DEFAULT_SETTINGS };
+export default class BetterSyncPlugin extends Plugin {
+  config: BetterSyncSettings = { ...DEFAULT_SETTINGS };
   private state: SyncState = emptyState();
   private syncChain: Promise<void> = Promise.resolve();
   private stateChain: Promise<void> = Promise.resolve();
@@ -96,7 +96,7 @@ export default class ObsyncPlugin extends Plugin {
     await this.loadState();
     await this.recoverInterruptedWrites();
 
-    this.addSettingTab(new ObsyncSettingTab(this.app, this));
+    this.addSettingTab(new BetterSyncSettingTab(this.app, this));
     this.addCommand({
       id: 'sync-now',
       name: 'Sync now',
@@ -113,7 +113,7 @@ export default class ObsyncPlugin extends Plugin {
       callback: () => void this.resetSyncState(),
     });
 
-    this.ribbonEl = this.addRibbonIcon('refresh-cw', 'Obsync: sync now', () => {
+    this.ribbonEl = this.addRibbonIcon('refresh-cw', 'BetterSync: sync now', () => {
       this.enqueueSync(true);
     });
 
@@ -139,7 +139,7 @@ export default class ObsyncPlugin extends Plugin {
   }
 
   private async loadSettings(): Promise<void> {
-    const saved = (await this.loadData()) as Partial<ObsyncSettings> | null;
+    const saved = (await this.loadData()) as Partial<BetterSyncSettings> | null;
     const excludes = Array.isArray(saved?.configExcludes)
       ? saved.configExcludes.filter((value): value is string => typeof value === 'string')
       : [...DEFAULT_SETTINGS.configExcludes];
@@ -174,22 +174,22 @@ export default class ObsyncPlugin extends Plugin {
 
   async testToken(): Promise<void> {
     if (!this.config.token) {
-      this.notify('Obsync: add a Dropbox token first.', true);
+      this.notify('BetterSync: add a Dropbox token first.', true);
       return;
     }
     try {
       await new DropboxClient(this.config.token).checkToken();
-      this.notify('Obsync: token works.', true);
+      this.notify('BetterSync: token works.', true);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.notify(`Obsync token test failed: ${message}`, true);
+      this.notify(`BetterSync token test failed: ${message}`, true);
     }
   }
 
   /** Forget what was synced. The next sync treats Dropbox and the vault as brand new. */
   async resetSyncState(): Promise<void> {
     if (this.running) {
-      this.notify('Obsync: wait for the current sync to finish, then reset.', true);
+      this.notify('BetterSync: wait for the current sync to finish, then reset.', true);
       return;
     }
     this.state = emptyState();
@@ -197,7 +197,7 @@ export default class ObsyncPlugin extends Plugin {
     this.lastSyncAt = 0;
     await this.persistState();
     this.setStatus('idle');
-    this.notify('Obsync: sync state reset. Next sync starts from scratch.', true);
+    this.notify('BetterSync: sync state reset. Next sync starts from scratch.', true);
     this.enqueueSync(true);
   }
 
@@ -232,8 +232,8 @@ export default class ObsyncPlugin extends Plugin {
   private refreshStatus(): void {
     const active = this.statusMode === 'syncing' || this.statusMode === 'queued';
     if (this.ribbonEl) {
-      this.ribbonEl.classList.toggle('obsync-syncing', active);
-      const label = active ? 'Obsync: syncing…' : 'Obsync: sync now';
+      this.ribbonEl.classList.toggle('bettersync-syncing', active);
+      const label = active ? 'BetterSync: syncing…' : 'BetterSync: sync now';
       this.ribbonEl.setAttribute('aria-label', label);
       this.ribbonEl.setAttribute('title', label);
     }
@@ -243,20 +243,20 @@ export default class ObsyncPlugin extends Plugin {
     let text: string;
     switch (this.statusMode) {
       case 'queued':
-        text = `Obsync: queued${detail}`;
+        text = `BetterSync: queued${detail}`;
         break;
       case 'syncing':
-        text = `Obsync: syncing${detail}`;
+        text = `BetterSync: syncing${detail}`;
         break;
       case 'error':
-        text = `Obsync: error${detail}`;
+        text = `BetterSync: error${detail}`;
         break;
       default:
-        text = `Obsync: idle · last ${ObsyncPlugin.ago(this.lastSyncAt)}`;
+        text = `BetterSync: idle · last ${BetterSyncPlugin.ago(this.lastSyncAt)}`;
     }
     this.statusEl.setText(text);
-    this.statusEl.classList.toggle('obsync-status-active', active);
-    this.statusEl.classList.toggle('obsync-status-error', this.statusMode === 'error');
+    this.statusEl.classList.toggle('bettersync-status-active', active);
+    this.statusEl.classList.toggle('bettersync-status-error', this.statusMode === 'error');
   }
 
   private statePath(name = 'state.json'): string {
@@ -499,9 +499,9 @@ export default class ObsyncPlugin extends Plugin {
       }
     }
 
-    const fresh = path + '.new.obsync-tmp';
-    const backup = path + '.old.obsync-tmp';
-    const legacy = path + '.obsync-tmp';
+    const fresh = path + '.new.bettersync-tmp';
+    const backup = path + '.old.bettersync-tmp';
+    const legacy = path + '.bettersync-tmp';
     this.suppressWrite([path, fresh, backup, legacy]);
     await this.removeIfExists(legacy);
 
@@ -558,8 +558,8 @@ export default class ObsyncPlugin extends Plugin {
         return;
       }
       for (const file of listing.files) {
-        if (!file.endsWith('.obsync-tmp')) continue;
-        const base = file.slice(0, -'.obsync-tmp'.length).replace(/\.(new|old)$/, '');
+        if (!file.endsWith('.bettersync-tmp')) continue;
+        const base = file.slice(0, -'.bettersync-tmp'.length).replace(/\.(new|old)$/, '');
         if (base) bases.add(base);
       }
       for (const child of listing.folders) {
@@ -580,9 +580,9 @@ export default class ObsyncPlugin extends Plugin {
     };
 
     for (const base of bases) {
-      const fresh = base + '.new.obsync-tmp';
-      const backup = base + '.old.obsync-tmp';
-      const legacy = base + '.obsync-tmp';
+      const fresh = base + '.new.bettersync-tmp';
+      const backup = base + '.old.bettersync-tmp';
+      const legacy = base + '.bettersync-tmp';
 
       if (await exists(base)) {
         // The replacement completed; any temp file is stale.
@@ -613,7 +613,7 @@ export default class ObsyncPlugin extends Plugin {
         await this.writeLocal(base, data, await contentHash(data), mtime);
       } catch (error) {
         // Leave the backup in place so the next launch can try again.
-        console.warn('Obsync: could not recover', base, error);
+        console.warn('BetterSync: could not recover', base, error);
       }
     }
   }
@@ -847,7 +847,7 @@ export default class ObsyncPlugin extends Plugin {
   private async runSync(manual: boolean, injectedClient?: DropboxClient): Promise<void> {
     if (!this.config.token) {
       if (manual || !this.authWarned) {
-        this.notify('Obsync: add your Dropbox access token in settings.', true);
+        this.notify('BetterSync: add your Dropbox access token in settings.', true);
         this.authWarned = true;
       }
       return;
@@ -882,7 +882,7 @@ export default class ObsyncPlugin extends Plugin {
         if (previousRoot && previousRoot !== root && hasTracked) {
           throw new Error(
             `Remote folder changed from "${previousRoot}" to "${root}". ` +
-              'Run "Obsync: Reset sync state" before syncing to a different folder.',
+              'Run "BetterSync: Reset sync state" before syncing to a different folder.',
           );
         }
         const full = await client.listFolder(root);
@@ -896,7 +896,7 @@ export default class ObsyncPlugin extends Plugin {
           if (wouldDelete > 0) {
             throw new Error(
               `Dropbox folder "${root}" is empty but ${wouldDelete} synced file(s) still exist locally. ` +
-                'Refusing to delete them. Run "Obsync: Reset sync state" if you really wiped Dropbox.',
+                'Refusing to delete them. Run "BetterSync: Reset sync state" if you really wiped Dropbox.',
             );
           }
         }
@@ -944,7 +944,7 @@ export default class ObsyncPlugin extends Plugin {
       const largeFiles: string[] = [];
       const recordFailure = (error: unknown, key: string): void => {
         failedFiles.push(key);
-        console.error(`Obsync: failed to sync ${key}`, error);
+        console.error(`BetterSync: failed to sync ${key}`, error);
         incomplete = true;
       };
       const recordLargeFile = (error: LargeFileError): void => {
@@ -1029,31 +1029,31 @@ export default class ObsyncPlugin extends Plugin {
       }
       if (retrySoon && !details.length) details.push('a file changed during sync; retrying');
       this.setStatus(failedFiles.length ? 'error' : 'idle', details.join(' · '));
-      if (details.length) this.notify(`Obsync: ${details.join(' · ')}.`, true);
+      if (details.length) this.notify(`BetterSync: ${details.join(' · ')}.`, true);
       if (retrySoon) {
         this.scheduleSync(1500);
         if (manual && !failedFiles.length && !largeFiles.length) {
           this.notify(
-            'Obsync: a file changed while it was downloading and was left untouched. Retrying.',
+            'BetterSync: a file changed while it was downloading and was left untouched. Retrying.',
             true,
           );
         }
       } else if (manual && !details.length) {
-        this.notify(`Obsync: synced ${actions.length} change(s).`, true);
+        this.notify(`BetterSync: synced ${actions.length} change(s).`, true);
       }
     } catch (error) {
-      console.error('Obsync sync failed', error);
+      console.error('BetterSync sync failed', error);
       const message = error instanceof Error ? error.message : String(error);
       const short = message.length > 60 ? message.slice(0, 60) + '…' : message;
       this.setStatus('error', short);
       if (error instanceof DropboxError && error.status === 401) {
-        this.notify('Obsync: token is invalid or expired. Generate a new one in the Dropbox App Console.', true);
+        this.notify('BetterSync: token is invalid or expired. Generate a new one in the Dropbox App Console.', true);
       } else if (error instanceof DropboxError && error.status === 403) {
-        this.notify('Obsync: token lacks permission. Check app permissions, then regenerate the token.', true);
+        this.notify('BetterSync: token lacks permission. Check app permissions, then regenerate the token.', true);
       } else if (error instanceof DropboxError && error.conflict) {
-        this.notify('Obsync: remote changed unexpectedly. Refreshing the file list and retrying.', true);
+        this.notify('BetterSync: remote changed unexpectedly. Refreshing the file list and retrying.', true);
       } else {
-        this.notify(`Obsync sync failed: ${message}`, manual);
+        this.notify(`BetterSync sync failed: ${message}`, manual);
       }
       if (error instanceof DropboxError && error.conflict) {
         // The cached remote view missed a file. Force a full listing before retrying.
@@ -1069,15 +1069,15 @@ export default class ObsyncPlugin extends Plugin {
   }
 }
 
-class ObsyncSettingTab extends PluginSettingTab {
-  constructor(app: App, private readonly plugin: ObsyncPlugin) {
+class BetterSyncSettingTab extends PluginSettingTab {
+  constructor(app: App, private readonly plugin: BetterSyncPlugin) {
     super(app, plugin);
   }
 
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl('h2', { text: 'Obsync (Dropbox)' });
+    containerEl.createEl('h2', { text: 'BetterSync (Dropbox)' });
 
     new Setting(containerEl)
       .setName('Dropbox access token')
@@ -1103,7 +1103,7 @@ class ObsyncSettingTab extends PluginSettingTab {
       .setName('Remote folder')
       .setDesc('Folder inside the Dropbox app folder that holds this vault. Use a different folder per vault.')
       .addText((text) => {
-        text.setPlaceholder('/obsync')
+        text.setPlaceholder('/bettersync')
           .setValue(this.plugin.config.remoteRoot)
           .onChange(async (value) => {
             this.plugin.config.remoteRoot = value.trim();
@@ -1125,7 +1125,7 @@ class ObsyncSettingTab extends PluginSettingTab {
       .setName('Sync Obsidian config')
       .setDesc(
         'Also sync the .obsidian/ folder: settings, themes, snippets and other plugins. ' +
-          "Obsync's own folder (token and state) is always excluded. Other plugins' data.json may contain API keys.",
+          "BetterSync's own folder (token and state) is always excluded. Other plugins' data.json may contain API keys.",
       )
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.config.syncConfig).onChange(async (value) => {

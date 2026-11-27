@@ -25,7 +25,7 @@ const baseState = () => ({
 
 const local = (hash, mtime = 1000, path = 'a.md') => new Map([[keyOf(path), { path, hash, mtime }]]);
 const remoteFile = (rev, hash, modified = 1000, path = 'a.md') => ({
-  remotePath: '/obsync/' + path,
+  remotePath: '/bettersync/' + path,
   path,
   rev,
   hash,
@@ -143,9 +143,9 @@ test('deleteRemote carries the planner decision threshold', () => {
 });
 
 test('path helpers and header-safe JSON', () => {
-  assert.equal(toRemotePath('Folder/নোট.md', '/obsync'), '/obsync/Folder/নোট.md');
-  assert.equal(fromRemotePath('/obsync/folder/নোট.md', '/obsync'), 'folder/নোট.md');
-  assert.equal(fromRemotePath('/other/note.md', '/obsync'), null);
+  assert.equal(toRemotePath('Folder/নোট.md', '/bettersync'), '/bettersync/Folder/নোট.md');
+  assert.equal(fromRemotePath('/bettersync/folder/নোট.md', '/bettersync'), 'folder/নোট.md');
+  assert.equal(fromRemotePath('/other/note.md', '/bettersync'), null);
   assert.equal(headerSafeJson({ path: '/নোট.md' }), '{"path":"/\\u09a8\\u09cb\\u099f.md"}');
 });
 
@@ -179,8 +179,8 @@ test('config folder is ignored unless config sync is enabled', () => {
 });
 
 test('the plugin own folder and trash/git stay ignored with config sync on', () => {
-  assert.equal(isIgnored('.obsidian/plugins/obsync/data.json', { syncConfig: true }), true);
-  assert.equal(isIgnored('.obsidian/plugins/obsync/state.json', { syncConfig: true }), true);
+  assert.equal(isIgnored('.obsidian/plugins/bettersync/data.json', { syncConfig: true }), true);
+  assert.equal(isIgnored('.obsidian/plugins/bettersync/state.json', { syncConfig: true }), true);
   assert.equal(
     isIgnored('.obsidian/plugins/bettersync/data.json', {
       syncConfig: true,
@@ -207,7 +207,7 @@ test('config exclusions match files and whole folders', () => {
 });
 
 test('content hash matches Dropbox block-hash algorithm', async () => {
-  const bytes = new TextEncoder().encode('hello obsync');
+  const bytes = new TextEncoder().encode('hello bettersync');
   const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   const hash = await contentHash(buffer);
   const blockDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', buffer));

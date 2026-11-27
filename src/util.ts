@@ -67,7 +67,7 @@ export async function contentHash(data: ArrayBuffer): Promise<string> {
 const ALWAYS_IGNORED_PREFIXES = ['.trash/', '.git/'];
 const CONFIG_DIR = '.obsidian/';
 /** The plugin's own folder holds the Dropbox token and sync state; never sync it. */
-const OWN_PLUGIN_PREFIX = '.obsidian/plugins/obsync/';
+const OWN_PLUGIN_PREFIX = '.obsidian/plugins/bettersync/';
 const IGNORED_NAMES = ['.ds_store', 'desktop.ini', 'thumbs.db'];
 
 export interface IgnoreOptions {
@@ -87,7 +87,7 @@ function matchesPrefix(path: string, prefix: string): boolean {
 
 export function isIgnored(relPath: string, options: IgnoreOptions = {}): boolean {
   const path = keyOf(relPath);
-  if (path.endsWith('.obsync-tmp')) return true;
+  if (path.endsWith('.bettersync-tmp')) return true;
 
   // These stay local regardless of the config setting.
   if (ALWAYS_IGNORED_PREFIXES.some((prefix) => path.startsWith(prefix) || path.includes('/' + prefix))) {

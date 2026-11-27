@@ -1,4 +1,4 @@
-export interface ObsyncSettings {
+export interface BetterSyncSettings {
   token: string;
   remoteRoot: string;
   autoSync: boolean;

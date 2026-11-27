@@ -22,7 +22,7 @@ await Promise.all([
   }),
 ]);
 
-const { DropboxError, ObsyncPlugin } = await import('./.build/main-plugin.js');
+const { DropboxError, BetterSyncPlugin } = await import('./.build/main-plugin.js');
 const { contentHash } = await import('./.build/util-main.js');
 
 const bytes = (text) => {
@@ -73,7 +73,7 @@ function makeAdapter(files, hooks = {}) {
 
 function setup(initial, hooks) {
   const files = { ...initial };
-  const plugin = Object.create(ObsyncPlugin.prototype);
+  const plugin = Object.create(BetterSyncPlugin.prototype);
   plugin.app = { vault: { adapter: makeAdapter(files, hooks) } };
   plugin.state = {
     version: 1,
@@ -83,7 +83,7 @@ function setup(initial, hooks) {
     dirty: {},
   };
   plugin.config = {
-    remoteRoot: '/obsync',
+    remoteRoot: '/bettersync',
     syncConfig: false,
     configExcludes: [],
     autoSync: false,
@@ -103,7 +103,7 @@ function downloadAction(plannedHash) {
     type: 'download',
     key: 'a.md',
     remote: {
-      remotePath: '/obsync/a.md',
+      remotePath: '/bettersync/a.md',
       path: 'a.md',
       rev: 'r2',
       hash: remoteHash,
@@ -147,7 +147,7 @@ test('an unchanged local file is replaced by the download', async () => {
   const result = await plugin.executeAction(client, downloadAction(await contentHash(original)));
 
   assert.equal(new TextDecoder().decode(files['a.md']), 'remote version');
-  assert.equal(result.remotePath, '/obsync/a.md');
+  assert.equal(result.remotePath, '/bettersync/a.md');
   assert.equal(await contentHash(files['a.md']), remoteHash);
 });
 
@@ -177,36 +177,36 @@ test('a failed replacement restores the original file', async () => {
   const original = bytes('original local content');
   const { plugin, files } = setup(
     { 'a.md': original },
-    { failRename: (from) => from.endsWith('.new.obsync-tmp') },
+    { failRename: (from) => from.endsWith('.new.bettersync-tmp') },
   );
 
   await assert.rejects(() => plugin.writeLocal('a.md', remoteData, remoteHash, 2000));
 
   assert.equal(new TextDecoder().decode(files['a.md']), 'original local content');
-  assert.equal(Object.hasOwn(files, 'a.md.old.obsync-tmp'), false);
+  assert.equal(Object.hasOwn(files, 'a.md.old.bettersync-tmp'), false);
 });
 
 test('startup recovery restores a file whose replacement was interrupted', async () => {
   const original = bytes('original local content');
   const { plugin, files } = setup({
-    'a.md.old.obsync-tmp': original,
-    'a.md.new.obsync-tmp': remoteData,
+    'a.md.old.bettersync-tmp': original,
+    'a.md.new.bettersync-tmp': remoteData,
   });
 
   await plugin.recoverInterruptedWrites();
 
   assert.equal(new TextDecoder().decode(files['a.md']), 'original local content');
-  assert.equal(Object.hasOwn(files, 'a.md.old.obsync-tmp'), false);
-  assert.equal(Object.hasOwn(files, 'a.md.new.obsync-tmp'), false);
+  assert.equal(Object.hasOwn(files, 'a.md.old.bettersync-tmp'), false);
+  assert.equal(Object.hasOwn(files, 'a.md.new.bettersync-tmp'), false);
 });
 
 test('startup recovery discards an unverified temp instead of restoring it', async () => {
-  const { plugin, files } = setup({ 'a.md.new.obsync-tmp': remoteData });
+  const { plugin, files } = setup({ 'a.md.new.bettersync-tmp': remoteData });
 
   await plugin.recoverInterruptedWrites();
 
   assert.equal(Object.hasOwn(files, 'a.md'), false);
-  assert.equal(Object.hasOwn(files, 'a.md.new.obsync-tmp'), false);
+  assert.equal(Object.hasOwn(files, 'a.md.new.bettersync-tmp'), false);
 });
 
 function conflictClient() {
@@ -219,7 +219,7 @@ function conflictClient() {
     },
     async getMetadata() {
       return {
-        remotePath: '/obsync/a.md',
+        remotePath: '/bettersync/a.md',
         path: 'a.md',
         rev: 'r3',
         hash: remoteHash,
@@ -232,7 +232,7 @@ function conflictClient() {
 const deleteAction = (knownDeleteTime, lastSyncedModified = 1000) => ({
   type: 'deleteRemote',
   key: 'a.md',
-  remotePath: '/obsync/a.md',
+  remotePath: '/bettersync/a.md',
   rev: 'r1',
   knownDeleteTime,
   lastSyncedModified,

@@ -1,4 +1,4 @@
-# Obsync Roadmap
+# BetterSync Roadmap
 
 Working list of what still needs to be fixed, ordered by importance.
 
@@ -31,12 +31,12 @@ These were fixed during the initial audit and are the baseline for the rest of t
 - [x] Guard against syncing when the remote folder is completely empty but tracked
       local files still exist.
 - [x] Guard against changing `remoteRoot` without resetting state.
-- [x] `Obsync: Reset sync state` command.
+- [x] `BetterSync: Reset sync state` command.
 - [x] `.obsidian/` config sync (toggle, per-path exclusions, own plugin folder and
       `workspace.json`/cache excluded by default).
 - [x] **P0 #2 — local replacements are crash-safe and their vault events are
       suppressed.** Writes go through a backup file, plugin-generated delete/modify
-      events are ignored, and leftover `.obsync-tmp` files are recovered at startup.
+      events are ignored, and leftover `.bettersync-tmp` files are recovered at startup.
 - [x] **P0 #3 — an unknown local deletion time no longer beats a newer remote
       edit.** `deleteRemote` actions carry both a known deletion timestamp and the
       last synced remote time; the planner and the execution-time conflict check use
@@ -91,8 +91,8 @@ change, and a skipped download is retried by the next sync.
 
 ### 2. Make the local file replacement crash-safe and event-safe
 
-> **Status: done (2026-11-27).** `writeLocal()` now writes `path.new.obsync-tmp`,
-> moves the original to `path.old.obsync-tmp` (instead of deleting it), renames the
+> **Status: done (2026-11-27).** `writeLocal()` now writes `path.new.bettersync-tmp`,
+> moves the original to `path.old.bettersync-tmp` (instead of deleting it), renames the
 > temp into place, verifies, and removes the backup. On failure the original is
 > restored. `suppressWrite()` / `isSuppressed()` keep the plugin's own watcher
 > events from becoming `dirty` / `pendingDeletes` entries (10 s window; content is
@@ -112,7 +112,7 @@ the file as locally deleted and delete the **remote** copy. It also leaves stale
   `writing: Set<string>` checked by `onLocalChange` / `onDelete` / `onRename`).
 - Replace in this order: write temp → verify → rename destination to a temp backup →
   rename new file into place → remove backup. On failure, restore the backup.
-- Add a startup recovery pass for leftover `.obsync-tmp` files: if the base file is
+- Add a startup recovery pass for leftover `.bettersync-tmp` files: if the base file is
   missing, restore the newest valid copy instead of letting the next sync delete the
   remote file.
 - Test: simulate a failure between the two renames and assert the original file (or
@@ -198,7 +198,7 @@ is the easiest way to reproduce the old plugin's symptoms.
 
 **Fix:**
 - Store a vault/device identity in state and in the remote folder (e.g. a small
-  `.obsync-id` file) so a fresh state can detect "this remote belongs to a vault I
+  `.bettersync-id` file) so a fresh state can detect "this remote belongs to a vault I
   have synced before".
 - On a fresh/empty state with a non-empty remote, require an explicit choice:
   "Adopt remote" (download/merge) or "Upload local" (re-upload everything), instead of

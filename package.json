@@ -1,5 +1,5 @@
 {
-  "name": "obsync",
+  "name": "bettersync",
   "version": "1.0.0",
   "description": "Minimal bidirectional Dropbox sync for Obsidian vaults",
   "main": "main.js",

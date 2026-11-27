@@ -3,7 +3,7 @@ import process from 'node:process';
 import { builtinModules } from 'node:module';
 
 const banner = `/*
-Obsync - generated bundle. Source: ~/Projects/obsync/src
+BetterSync - generated bundle. Source: ~/Projects/bettersync/src
 */
 `;
 

@@ -14,7 +14,7 @@ await build({
   logLevel: 'silent',
 });
 
-const { DropboxError, ObsyncPlugin, notices } = await import('./.build/isolation/plugin.js');
+const { DropboxError, BetterSyncPlugin, notices } = await import('./.build/isolation/plugin.js');
 const { contentHash } = await import('./.build/isolation/util.js');
 
 const bytes = (text) => {
@@ -48,7 +48,7 @@ function makeAdapter(files, sizes) {
 function setup(contents, { sizes = {} } = {}) {
   const files = { ...contents };
   notices.length = 0;
-  const plugin = Object.create(ObsyncPlugin.prototype);
+  const plugin = Object.create(BetterSyncPlugin.prototype);
   plugin.app = {
     vault: {
       adapter: makeAdapter(files, sizes),
@@ -61,7 +61,7 @@ function setup(contents, { sizes = {} } = {}) {
   };
   plugin.config = {
     token: 'test-token',
-    remoteRoot: '/obsync',
+    remoteRoot: '/bettersync',
     autoSync: false,
     syncConfig: false,
     configExcludes: [],
@@ -74,13 +74,13 @@ function setup(contents, { sizes = {} } = {}) {
     pendingDeletes: {},
     dirty: {},
     cursor: 'cursor-1',
-    cursorRoot: '/obsync',
+    cursorRoot: '/bettersync',
     lastFullList: Date.now(),
   };
   plugin.suppressedWrites = new Map();
   plugin.authWarned = false;
   plugin.lastNotice = 0;
-  plugin.ensuredRoot = '/obsync';
+  plugin.ensuredRoot = '/bettersync';
   plugin.statusMode = 'idle';
   plugin.statusDetail = '';
   plugin.persistState = async () => {};
@@ -107,7 +107,7 @@ function remoteFromState(plugin) {
   for (const [key, record] of Object.entries(plugin.state.files)) {
     if (record.deleted) continue;
     remote.set(key, {
-      remotePath: '/obsync/' + key,
+      remotePath: '/bettersync/' + key,
       path: key,
       rev: record.rev,
       hash: record.hash,
@@ -170,10 +170,10 @@ test('one rejected upload does not block later actions and is retried next run',
   await seedSynced(plugin, old);
   const oldBHash = plugin.state.files['b.md'].hash;
 
-  const first = fakeClient({ failPath: '/obsync/b.md' });
+  const first = fakeClient({ failPath: '/bettersync/b.md' });
   const logs = await captureLogs(() => plugin.runSync(true, first));
 
-  assert.deepEqual(first.uploads, ['/obsync/a.md', '/obsync/b.md', '/obsync/c.md']);
+  assert.deepEqual(first.uploads, ['/bettersync/a.md', '/bettersync/b.md', '/bettersync/c.md']);
   assert.equal(plugin.state.files['a.md'].hash, await contentHash(updated['a.md']));
   assert.equal(plugin.state.files['b.md'].hash, oldBHash);
   assert.equal(plugin.state.cursor, '');
@@ -186,7 +186,7 @@ test('one rejected upload does not block later actions and is retried next run',
   const second = fakeClient({ remote: remoteFromState(plugin) });
   await captureLogs(() => plugin.runSync(false, second));
 
-  assert.deepEqual(second.uploads, ['/obsync/b.md']);
+  assert.deepEqual(second.uploads, ['/bettersync/b.md']);
   assert.equal(plugin.state.files['b.md'].hash, await contentHash(updated['b.md']));
   assert.notEqual(plugin.state.cursor, '');
   assert.equal(plugin.statusMode, 'idle');
@@ -196,11 +196,11 @@ test('an auth failure still aborts the run with the existing notice', async () =
   const { plugin } = setup({ 'a.md': bytes('a new'), 'b.md': bytes('b new') });
   await seedSynced(plugin, { 'a.md': bytes('a old'), 'b.md': bytes('b old') });
   const denied = new DropboxError('unauthorized', 401, 'invalid_access_token');
-  const client = fakeClient({ failPath: '/obsync/a.md', failError: denied });
+  const client = fakeClient({ failPath: '/bettersync/a.md', failError: denied });
 
   await captureLogs(() => plugin.runSync(true, client));
 
-  assert.deepEqual(client.uploads, ['/obsync/a.md']);
+  assert.deepEqual(client.uploads, ['/bettersync/a.md']);
   assert.equal(plugin.state.cursor, 'cursor-1');
   assert.ok(
     notices.some((message) => /token is invalid or expired/.test(message)),
@@ -218,7 +218,7 @@ test('an oversized file is skipped with a warning while other files sync', async
 
   const logs = await captureLogs(() => plugin.runSync(true, client));
 
-  assert.deepEqual(client.uploads, ['/obsync/ok.md']);
+  assert.deepEqual(client.uploads, ['/bettersync/ok.md']);
   assert.equal(plugin.state.files['big.bin'], undefined);
   assert.equal(plugin.state.cursor, '');
   assert.match(plugin.statusDetail, /1 file over 150 MB skipped/);
@@ -243,7 +243,7 @@ test('an oversized download is skipped without writing the local file', async ()
     type: 'download',
     key: 'big.bin',
     remote: {
-      remotePath: '/obsync/big.bin',
+      remotePath: '/bettersync/big.bin',
       path: 'big.bin',
       rev: 'r1',
       hash: 'h1',
