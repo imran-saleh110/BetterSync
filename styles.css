@@ -1,0 +1,17 @@
+.obsync-syncing svg {
+  animation: obsync-spin 1s linear infinite;
+}
+
+@keyframes obsync-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.obsync-status-active {
+  color: var(--text-accent);
+}
+
+.obsync-status-error {
+  color: var(--text-error);
+}

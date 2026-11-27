@@ -1,0 +1,146 @@
+import type { Action, LocalFile, RemoteFile, StateRecord, SyncState } from './types';
+
+function uploadAction(
+  key: string,
+  local: LocalFile,
+  remote: RemoteFile | undefined,
+): Action {
+  return {
+    type: 'upload',
+    key,
+    localPath: local.path,
+    expectedRev: remote?.rev ?? null,
+    hash: local.hash,
+    mtime: local.mtime,
+  };
+}
+
+/**
+ * Decide every per-file operation from three sources of truth:
+ * what is on disk, what is in Dropbox, and what we last synced.
+ *
+ * A file is only "changed" relative to the last synced state. If both sides
+ * changed, the newer timestamp wins; timestamps travel with the file because
+ * uploads set Dropbox client_modified to the local mtime and downloads use
+ * that same value as the local mtime.
+ */
+export function planSync(
+  local: Map<string, LocalFile>,
+  remote: Map<string, RemoteFile>,
+  state: SyncState,
+  now = Date.now(),
+): Action[] {
+  const actions: Action[] = [];
+  const keys = new Set([
+    ...local.keys(),
+    ...remote.keys(),
+    ...Object.keys(state.files),
+  ]);
+
+  for (const key of keys) {
+    const localFile = local.get(key);
+    const remoteFile = remote.get(key);
+    const prev: StateRecord | undefined = state.files[key];
+    const deletedAt = state.pendingDeletes[key];
+
+    if (localFile && remoteFile) {
+      const localChanged = !prev || prev.deleted || localFile.hash !== prev.hash;
+      const remoteChanged = !prev || prev.deleted || remoteFile.rev !== prev.rev;
+
+      if (!localChanged && !remoteChanged) continue;
+      if (localChanged && !remoteChanged) {
+        actions.push(uploadAction(key, localFile, remoteFile));
+      } else if (remoteChanged && !localChanged) {
+        actions.push({ type: 'download', key, remote: remoteFile });
+      } else if (remoteFile.modified >= localFile.mtime) {
+        // Tie goes to the remote side for deterministic behavior.
+        actions.push({ type: 'download', key, remote: remoteFile });
+      } else {
+        actions.push(uploadAction(key, localFile, remoteFile));
+      }
+      continue;
+    }
+
+    if (localFile && !remoteFile) {
+      if (!prev || prev.deleted) {
+        actions.push(uploadAction(key, localFile, undefined));
+      } else if (prev.rev !== null) {
+        // The file used to be in Dropbox but is gone now.
+        if (localFile.hash !== prev.hash) {
+          // Local edit beats a remote deletion (Dropbox exposes no deletion time).
+          actions.push(uploadAction(key, localFile, undefined));
+        } else {
+          actions.push({
+            type: 'deleteLocal',
+            key,
+            localPath: localFile.path,
+            hash: localFile.hash,
+          });
+        }
+      } else if (localFile.hash !== prev.hash) {
+        actions.push(uploadAction(key, localFile, undefined));
+      }
+      continue;
+    }
+
+    if (!localFile && remoteFile) {
+      if (!prev || prev.deleted) {
+        actions.push({ type: 'download', key, remote: remoteFile });
+      } else if (prev.hash === remoteFile.hash && prev.rev === remoteFile.rev) {
+        actions.push({
+          type: 'deleteRemote',
+          key,
+          remotePath: remoteFile.remotePath,
+          rev: remoteFile.rev,
+        });
+      } else {
+        const localDeleteTime = deletedAt ?? prev.deletedAt ?? now;
+        if (remoteFile.modified > localDeleteTime) {
+          actions.push({ type: 'download', key, remote: remoteFile });
+        } else {
+          actions.push({
+            type: 'deleteRemote',
+            key,
+            remotePath: remoteFile.remotePath,
+            rev: remoteFile.rev,
+          });
+        }
+      }
+      continue;
+    }
+
+    // Gone from both sides: remember the deletion so it cannot come back.
+    if (prev && !prev.deleted) {
+      actions.push({ type: 'tombstone', key, prev });
+    }
+  }
+
+  return actions;
+}
+
+/**
+ * A 409 on upload means our cached remote view was wrong: the path already
+ * exists in Dropbox (case-only/Unicode-equivalent names and stale cursors both
+ * cause this). Ask Dropbox for the real file, then decide what is safe.
+ */
+export function resolveUploadConflict(
+  local: LocalFile,
+  actual: RemoteFile,
+): 'adopt' | 'remote' | 'retry' {
+  // Identical content: no data would be lost, just record the real rev.
+  if (actual.hash && actual.hash === local.hash) return 'adopt';
+  // The other device changed this file more recently; keep its version.
+  if (actual.modified > local.mtime) return 'remote';
+  // Our version is newer; overwrite it using the real rev.
+  return 'retry';
+}
+
+export function pruneTombstones(state: SyncState, now = Date.now()): void {
+  const maxAge = 180 * 24 * 60 * 60 * 1000;
+  for (const [key, record] of Object.entries(state.files)) {
+    if (record.deleted && record.deletedAt && now - record.deletedAt > maxAge) {
+      delete state.files[key];
+      delete state.pendingDeletes[key];
+    }
+  }
+}

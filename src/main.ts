@@ -1,0 +1,802 @@
+import {
+  App,
+  Notice,
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  TAbstractFile,
+  TFolder,
+  normalizePath,
+} from 'obsidian';
+import { DropboxClient, DropboxError, isCursorReset } from './dropbox';
+import { planSync, pruneTombstones, resolveUploadConflict } from './sync';
+import {
+  emptyState,
+  type Action,
+  type LocalFile,
+  type ObsyncSettings,
+  type RemoteFile,
+  type SyncState,
+} from './types';
+import {
+  contentHash,
+  isIgnored,
+  keyOf,
+  parentFolders,
+  sleep,
+  toRemotePath,
+} from './util';
+
+const DEFAULT_SETTINGS: ObsyncSettings = {
+  token: '',
+  remoteRoot: '/obsync',
+  autoSync: true,
+};
+
+class SkipAction extends Error {}
+
+class RemoteWinsError extends Error {
+  constructor(readonly remote: RemoteFile) {
+    super('remote file is newer');
+    this.name = 'RemoteWinsError';
+  }
+}
+
+interface ActionResult {
+  rev?: string;
+  localSize?: number;
+  remotePath?: string;
+}
+
+export default class ObsyncPlugin extends Plugin {
+  config: ObsyncSettings = { ...DEFAULT_SETTINGS };
+  private state: SyncState = emptyState();
+  private syncChain: Promise<void> = Promise.resolve();
+  private stateChain: Promise<void> = Promise.resolve();
+  private syncTimer: number | null = null;
+  private startupTimer: number | null = null;
+  private lastNotice = 0;
+  private authWarned = false;
+  private running = false;
+  private ribbonEl: HTMLElement | null = null;
+  private statusEl: HTMLElement | null = null;
+  private statusMode: 'idle' | 'queued' | 'syncing' | 'error' = 'idle';
+  private statusDetail = '';
+  private lastSyncAt = 0;
+  private ensuredRoot = '';
+
+  async onload(): Promise<void> {
+    await this.loadSettings();
+    await this.loadState();
+
+    this.addSettingTab(new ObsyncSettingTab(this.app, this));
+    this.addCommand({
+      id: 'sync-now',
+      name: 'Sync now',
+      callback: () => this.enqueueSync(true),
+    });
+    this.addCommand({
+      id: 'test-token',
+      name: 'Test Dropbox token',
+      callback: () => void this.testToken(),
+    });
+    this.addCommand({
+      id: 'reset-sync-state',
+      name: 'Reset sync state (treat both sides as new)',
+      callback: () => void this.resetSyncState(),
+    });
+
+    this.ribbonEl = this.addRibbonIcon('refresh-cw', 'Obsync: sync now', () => {
+      this.enqueueSync(true);
+    });
+
+    this.statusEl = this.addStatusBarItem();
+    this.refreshStatus();
+    this.registerInterval(window.setInterval(() => this.refreshStatus(), 30_000));
+
+    this.registerEvent(this.app.vault.on('modify', (file) => this.onLocalChange(file)));
+    this.registerEvent(this.app.vault.on('create', (file) => this.onLocalChange(file)));
+    this.registerEvent(this.app.vault.on('delete', (file) => this.onDelete(file)));
+    this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.onRename(file, oldPath)));
+
+    this.app.workspace.onLayoutReady(() => {
+      this.startupTimer = window.setTimeout(() => {
+        if (this.config.autoSync) this.enqueueSync(false);
+      }, 5000);
+    });
+  }
+
+  onunload(): void {
+    if (this.syncTimer !== null) clearTimeout(this.syncTimer);
+    if (this.startupTimer !== null) clearTimeout(this.startupTimer);
+  }
+
+  private async loadSettings(): Promise<void> {
+    const saved = (await this.loadData()) as Partial<ObsyncSettings> | null;
+    this.config = { ...DEFAULT_SETTINGS, ...(saved ?? {}) };
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData(this.config);
+  }
+
+  /** A conflict means our cached remote view was stale; next sync must list everything. */
+  private invalidateRemoteView(): void {
+    this.state.cursor = '';
+    this.state.cursorRoot = '';
+    this.state.lastFullList = 0;
+    this.ensuredRoot = '';
+    void this.persistState();
+  }
+
+  async testToken(): Promise<void> {
+    if (!this.config.token) {
+      this.notify('Obsync: add a Dropbox token first.', true);
+      return;
+    }
+    try {
+      await new DropboxClient(this.config.token).checkToken();
+      this.notify('Obsync: token works.', true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.notify(`Obsync token test failed: ${message}`, true);
+    }
+  }
+
+  /** Forget what was synced. The next sync treats Dropbox and the vault as brand new. */
+  async resetSyncState(): Promise<void> {
+    if (this.running) {
+      this.notify('Obsync: wait for the current sync to finish, then reset.', true);
+      return;
+    }
+    this.state = emptyState();
+    this.ensuredRoot = '';
+    this.lastSyncAt = 0;
+    await this.persistState();
+    this.setStatus('idle');
+    this.notify('Obsync: sync state reset. Next sync starts from scratch.', true);
+    this.enqueueSync(true);
+  }
+
+  private notify(message: string, always = false): void {
+    if (always || Date.now() - this.lastNotice > 5000) {
+      new Notice(message);
+      this.lastNotice = Date.now();
+    }
+  }
+
+  private setStatus(mode: typeof this.statusMode, detail = ''): void {
+    this.statusMode = mode;
+    this.statusDetail = detail;
+    this.refreshStatus();
+  }
+
+  private static ago(timestamp: number): string {
+    if (!timestamp) return 'never';
+    const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+    if (seconds < 60) return `${seconds}s ago`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ago`;
+    return `${Math.floor(minutes / 60)}h ago`;
+  }
+
+  private refreshStatus(): void {
+    const active = this.statusMode === 'syncing' || this.statusMode === 'queued';
+    if (this.ribbonEl) {
+      this.ribbonEl.classList.toggle('obsync-syncing', active);
+      const label = active ? 'Obsync: syncing…' : 'Obsync: sync now';
+      this.ribbonEl.setAttribute('aria-label', label);
+      this.ribbonEl.setAttribute('title', label);
+    }
+    if (!this.statusEl) return;
+
+    const detail = this.statusDetail ? ` · ${this.statusDetail}` : '';
+    let text: string;
+    switch (this.statusMode) {
+      case 'queued':
+        text = `Obsync: queued${detail}`;
+        break;
+      case 'syncing':
+        text = `Obsync: syncing${detail}`;
+        break;
+      case 'error':
+        text = `Obsync: error${detail}`;
+        break;
+      default:
+        text = `Obsync: idle · last ${ObsyncPlugin.ago(this.lastSyncAt)}`;
+    }
+    this.statusEl.setText(text);
+    this.statusEl.classList.toggle('obsync-status-active', active);
+    this.statusEl.classList.toggle('obsync-status-error', this.statusMode === 'error');
+  }
+
+  private statePath(name = 'state.json'): string {
+    return normalizePath(`${this.manifest.dir}/${name}`);
+  }
+
+  private async loadState(): Promise<void> {
+    const adapter = this.app.vault.adapter;
+    for (const name of ['state.json', 'state.json.bak']) {
+      try {
+        const parsed = JSON.parse(await adapter.read(this.statePath(name)));
+        if (parsed?.version === 1 && parsed.files && typeof parsed.files === 'object') {
+          this.state = {
+            ...emptyState(),
+            ...parsed,
+            pendingMoves: Array.isArray(parsed.pendingMoves) ? parsed.pendingMoves : [],
+            pendingDeletes: parsed.pendingDeletes ?? {},
+            dirty: parsed.dirty ?? {},
+            cursor: parsed.cursor ?? null,
+            cursorRoot: parsed.cursorRoot ?? '',
+            lastFullList: parsed.lastFullList,
+          };
+          this.lastSyncAt = parsed.lastSyncAt ?? 0;
+          return;
+        }
+      } catch {
+        // try the backup, then start fresh
+      }
+    }
+    this.state = emptyState();
+  }
+
+  /** Atomic state writes: temp file -> backup -> rename, so a crash never truncates state. */
+  private persistState(): Promise<void> {
+    this.stateChain = this.stateChain.catch(() => undefined).then(async () => {
+      const adapter = this.app.vault.adapter;
+      const tmp = this.statePath('state.json.tmp');
+      const main = this.statePath();
+      const backup = this.statePath('state.json.bak');
+      const json = JSON.stringify(this.state);
+      await adapter.write(tmp, json);
+      try {
+        if (await adapter.exists(main)) {
+          // adapter.copy() uses COPYFILE_EXCL, so an old backup must go first.
+          if (await adapter.exists(backup)) await adapter.remove(backup);
+          await adapter.copy(main, backup);
+        }
+      } catch {
+        // backup is best-effort
+      }
+      // Obsidian's adapter.rename() refuses to overwrite an existing destination
+      // ("Destination file already exists!"), so replace the file explicitly.
+      try {
+        await adapter.rename(tmp, main);
+      } catch {
+        if (await adapter.exists(main)) await adapter.remove(main);
+        try {
+          await adapter.rename(tmp, main);
+        } catch {
+          // Some adapters cannot rename over anything; fall back to a direct write.
+          await adapter.write(main, json);
+          try {
+            await adapter.remove(tmp);
+          } catch {
+            // a leftover temp file is harmless
+          }
+        }
+      }
+    });
+    return this.stateChain;
+  }
+
+  private scheduleSync(delay: number): void {
+    if (!this.config.autoSync) return;
+    if (this.statusMode === 'idle') this.setStatus('queued');
+    if (this.syncTimer !== null) clearTimeout(this.syncTimer);
+    this.syncTimer = window.setTimeout(() => {
+      this.syncTimer = null;
+      this.enqueueSync(false);
+    }, delay);
+  }
+
+  private enqueueSync(manual: boolean): void {
+    if (this.running && manual) {
+      this.scheduleSync(1000);
+      return;
+    }
+    this.syncChain = this.syncChain.catch(() => undefined).then(() => this.runSync(manual));
+  }
+
+  private onLocalChange(file: TAbstractFile): void {
+    // Folders are not synced (Dropbox folders are created on demand), and marking
+    // them dirty would leave entries that never match a file action.
+    if (file instanceof TFolder) return;
+    if (isIgnored(file.path)) return;
+    this.state.dirty[keyOf(file.path)] = Date.now();
+    void this.persistState();
+    this.scheduleSync(1200);
+  }
+
+  private onDelete(file: TAbstractFile): void {
+    if (file instanceof TFolder) return;
+    if (isIgnored(file.path)) return;
+    const key = keyOf(file.path);
+    this.state.pendingDeletes[key] = Date.now();
+    delete this.state.dirty[key];
+    void this.persistState();
+    this.scheduleSync(1200);
+  }
+
+  private onRename(file: TAbstractFile, oldPath: string): void {
+    if (isIgnored(oldPath) && isIgnored(file.path)) return;
+
+    if (file instanceof TFolder) {
+      const oldPrefix = keyOf(oldPath) + '/';
+      const newFolder = file.path.replace(/\/+$/, '');
+      for (const [key, record] of Object.entries(this.state.files)) {
+        if (!key.startsWith(oldPrefix)) continue;
+        const suffix = key.slice(oldPrefix.length);
+        const oldLocal = record.localPath || oldPath.replace(/\/+$/, '') + '/' + suffix;
+        this.state.pendingMoves.push({
+          from: oldLocal,
+          to: newFolder + '/' + suffix,
+        });
+      }
+    } else {
+      this.state.pendingMoves.push({ from: oldPath, to: file.path });
+    }
+
+    const oldKey = keyOf(oldPath);
+    const newKey = keyOf(file.path);
+    delete this.state.pendingDeletes[newKey];
+    if (this.state.dirty[oldKey]) {
+      this.state.dirty[newKey] = this.state.dirty[oldKey];
+      delete this.state.dirty[oldKey];
+    } else {
+      this.state.dirty[newKey] = Date.now();
+    }
+    void this.persistState();
+    this.scheduleSync(1200);
+  }
+
+  private async scanLocal(): Promise<Map<string, LocalFile>> {
+    const files = new Map<string, LocalFile>();
+    const adapter = this.app.vault.adapter;
+    for (const file of this.app.vault.getFiles()) {
+      if (isIgnored(file.path)) continue;
+      const key = keyOf(file.path);
+      const record = this.state.files[key];
+      const stat = file.stat;
+      const cached =
+        record &&
+        !record.deleted &&
+        !this.state.dirty[key] &&
+        record.localMtime === stat.mtime &&
+        record.localSize === stat.size &&
+        Boolean(record.hash);
+      const hash = cached
+        ? record.hash
+        : await contentHash(await adapter.readBinary(file.path));
+      files.set(key, { path: file.path, hash, mtime: stat.mtime });
+    }
+    return files;
+  }
+
+  private async readLocal(path: string): Promise<{ data: ArrayBuffer; hash: string }> {
+    const data = await this.app.vault.adapter.readBinary(path);
+    return { data, hash: await contentHash(data) };
+  }
+
+  private async writeLocal(path: string, data: ArrayBuffer, hash: string, mtime: number): Promise<void> {
+    const adapter = this.app.vault.adapter;
+    for (const folder of parentFolders(path)) {
+      try {
+        await adapter.mkdir(normalizePath(folder));
+      } catch {
+        // already exists
+      }
+    }
+
+    const tmp = path + '.obsync-tmp';
+    await adapter.writeBinary(tmp, data, { mtime });
+    const writtenHash = await contentHash(await adapter.readBinary(tmp));
+    if (writtenHash !== hash) throw new Error(`Write verification failed for ${path}`);
+
+    try {
+      await adapter.rename(tmp, path);
+    } catch (error) {
+      // Obsidian's adapter.rename() refuses to overwrite an existing destination.
+      if (!(await adapter.exists(path))) throw error;
+      await adapter.remove(path);
+      await adapter.rename(tmp, path);
+    }
+
+    const finalHash = await contentHash(await adapter.readBinary(path));
+    if (finalHash !== hash) throw new Error(`Final verification failed for ${path}`);
+  }
+
+  private async processMoves(
+    client: DropboxClient,
+    local: Map<string, LocalFile>,
+    remote: Map<string, RemoteFile>,
+  ): Promise<boolean> {
+    const moves = this.state.pendingMoves.slice();
+    if (moves.length === 0) return false;
+
+    let changed = false;
+    for (const move of moves) {
+      const fromKey = keyOf(move.from);
+      const toKey = keyOf(move.to);
+      try {
+        if (remote.has(fromKey) && local.has(toKey)) {
+          await client.move(
+            toRemotePath(move.from, this.config.remoteRoot),
+            toRemotePath(move.to, this.config.remoteRoot),
+          );
+          const record = this.state.files[fromKey];
+          if (record) {
+            this.state.files[toKey] = {
+              ...record,
+              localPath: local.get(toKey)?.path ?? move.to,
+            };
+            delete this.state.files[fromKey];
+          }
+          delete this.state.pendingDeletes[fromKey];
+          delete this.state.pendingDeletes[toKey];
+          changed = true;
+        }
+      } catch (error) {
+        if (error instanceof DropboxError && error.auth) throw error;
+        // Fall back to the normal diff: delete the old remote path, upload the new one.
+      }
+      const index = this.state.pendingMoves.indexOf(move);
+      if (index !== -1) this.state.pendingMoves.splice(index, 1);
+    }
+    await this.persistState();
+    return changed;
+  }
+
+  private async executeAction(client: DropboxClient, action: Action): Promise<ActionResult | undefined> {
+    switch (action.type) {
+      case 'upload': {
+        const current = await this.readLocal(action.localPath);
+        if (current.hash !== action.hash) throw new SkipAction();
+        const remotePath = toRemotePath(action.localPath, this.config.remoteRoot);
+        let uploaded: any;
+        try {
+          uploaded = await client.upload(
+            remotePath,
+            current.data,
+            action.expectedRev,
+            action.mtime,
+            current.hash,
+          );
+        } catch (error) {
+          if (!(error instanceof DropboxError && error.conflict)) throw error;
+          // Our cached view missed an existing file. Ask Dropbox what is really there.
+          const actual = await client.getMetadata(remotePath, this.config.remoteRoot);
+          if (!actual) throw error;
+          const decision = resolveUploadConflict(
+            { path: action.localPath, hash: current.hash, mtime: action.mtime },
+            actual,
+          );
+          if (decision === 'remote') throw new RemoteWinsError(actual);
+          if (decision === 'adopt') {
+            // Same bytes already in Dropbox; record the real rev instead of failing.
+            return {
+              rev: actual.rev,
+              localSize: current.data.byteLength,
+              remotePath: actual.remotePath,
+            };
+          }
+          uploaded = await client.upload(
+            actual.remotePath,
+            current.data,
+            actual.rev,
+            action.mtime,
+            current.hash,
+          );
+        }
+        return {
+          rev: String(uploaded?.rev ?? ''),
+          localSize: current.data.byteLength,
+          remotePath: String(uploaded?.path_lower ?? remotePath),
+        };
+      }
+      case 'download': {
+        const { data } = await client.download(action.remote.remotePath);
+        const hash = await contentHash(data);
+        if (action.remote.hash && hash !== action.remote.hash) {
+          throw new Error(`Downloaded content is corrupt: ${action.remote.path}`);
+        }
+        const localPath = this.state.files[action.key]?.localPath ?? action.remote.path;
+        await this.writeLocal(localPath, data, hash, action.remote.modified);
+        return { localSize: data.byteLength, remotePath: action.remote.remotePath };
+      }
+      case 'deleteRemote': {
+        try {
+          await client.delete(action.remotePath, action.rev);
+        } catch (error) {
+          if (!(error instanceof DropboxError && error.conflict)) throw error;
+          // Another device changed this file; re-check before deleting anything.
+          const actual = await client.getMetadata(action.remotePath, this.config.remoteRoot);
+          if (!actual) return undefined; // already gone
+          const deletedAt =
+            this.state.pendingDeletes[action.key] ??
+            this.state.files[action.key]?.deletedAt ??
+            Date.now();
+          if (actual.modified > deletedAt) throw new RemoteWinsError(actual);
+          await client.delete(actual.remotePath, actual.rev);
+        }
+        return undefined;
+      }
+      case 'deleteLocal': {
+        const current = await this.readLocal(action.localPath);
+        if (current.hash !== action.hash) throw new SkipAction();
+        await this.app.vault.adapter.remove(action.localPath);
+        return undefined;
+      }
+      case 'tombstone':
+        return undefined;
+    }
+  }
+
+  private applyAction(action: Action, result?: ActionResult): void {
+    delete this.state.pendingDeletes[action.key];
+    delete this.state.dirty[action.key];
+    const now = Date.now();
+
+    switch (action.type) {
+      case 'upload':
+        this.state.files[action.key] = {
+          hash: action.hash,
+          rev: result?.rev ?? '',
+          modified: action.mtime,
+          localPath: action.localPath,
+          remotePath: result?.remotePath,
+          localMtime: action.mtime,
+          localSize: result?.localSize,
+          deleted: false,
+        };
+        break;
+      case 'download':
+        this.state.files[action.key] = {
+          hash: action.remote.hash,
+          rev: action.remote.rev,
+          modified: action.remote.modified,
+          localPath: this.state.files[action.key]?.localPath ?? action.remote.path,
+          remotePath: result?.remotePath ?? action.remote.remotePath,
+          localMtime: action.remote.modified,
+          localSize: result?.localSize,
+          deleted: false,
+        };
+        break;
+      case 'deleteRemote':
+      case 'deleteLocal': {
+        const prev = this.state.files[action.key];
+        this.state.files[action.key] = {
+          hash: prev?.hash ?? '',
+          rev: null,
+          modified: prev?.modified ?? now,
+          localPath: prev?.localPath ?? action.key,
+          deleted: true,
+          deletedAt: prev?.deletedAt ?? now,
+        };
+        break;
+      }
+      case 'tombstone':
+        this.state.files[action.key] = {
+          ...action.prev,
+          rev: null,
+          deleted: true,
+          deletedAt: action.prev.deletedAt ?? now,
+        };
+        break;
+    }
+  }
+
+  /** Reconstruct the known remote side from state; deltas then patch only changed entries. */
+  private remoteFromState(): Map<string, RemoteFile> {
+    const remote = new Map<string, RemoteFile>();
+    for (const [key, record] of Object.entries(this.state.files)) {
+      if (record.deleted || !record.rev) continue;
+      remote.set(key, {
+        remotePath: record.remotePath ?? toRemotePath(record.localPath, this.config.remoteRoot),
+        path: record.localPath,
+        rev: record.rev,
+        hash: record.hash,
+        modified: record.modified,
+      });
+    }
+    return remote;
+  }
+
+  private async runSync(manual: boolean): Promise<void> {
+    if (!this.config.token) {
+      if (manual || !this.authWarned) {
+        this.notify('Obsync: add your Dropbox access token in settings.', true);
+        this.authWarned = true;
+      }
+      return;
+    }
+
+    this.running = true;
+    this.setStatus('syncing', 'starting…');
+    const client = new DropboxClient(this.config.token);
+    const root = this.config.remoteRoot;
+    const now = Date.now();
+
+    try {
+      if (this.ensuredRoot !== root) {
+        await client.ensureFolder(root);
+        this.ensuredRoot = root;
+      }
+      this.setStatus('syncing', 'checking files…');
+      const local = await this.scanLocal();
+
+      let remote = this.remoteFromState();
+      let nextCursor = this.state.cursor ?? '';
+      let nextFullList = this.state.lastFullList ?? 0;
+      const fullListDue =
+        !nextCursor ||
+        this.state.cursorRoot !== root ||
+        now - nextFullList > 30 * 60 * 1000;
+
+      if (fullListDue) {
+        this.setStatus('syncing', 'listing remote…');
+        const previousRoot = this.state.cursorRoot ?? '';
+        const hasTracked = Object.values(this.state.files).some((record) => !record.deleted);
+        if (previousRoot && previousRoot !== root && hasTracked) {
+          throw new Error(
+            `Remote folder changed from "${previousRoot}" to "${root}". ` +
+              'Run "Obsync: Reset sync state" before syncing to a different folder.',
+          );
+        }
+        const full = await client.listFolder(root);
+        // An accidentally wiped (or wrong) remote folder would otherwise look like
+        // "every file was deleted remotely" and delete the whole local vault.
+        if (full.files.size === 0) {
+          const wouldDelete = Object.entries(this.state.files).filter(
+            ([key, record]) => !record.deleted && local.has(key),
+          ).length;
+          if (wouldDelete > 0) {
+            throw new Error(
+              `Dropbox folder "${root}" is empty but ${wouldDelete} synced file(s) still exist locally. ` +
+                'Refusing to delete them. Run "Obsync: Reset sync state" if you really wiped Dropbox.',
+            );
+          }
+        }
+        remote = full.files;
+        nextCursor = full.cursor;
+        nextFullList = now;
+      } else {
+        this.setStatus('syncing', 'checking remote…');
+        try {
+          const delta = await client.listChanges(nextCursor, root);
+          for (const [key, file] of delta.files) remote.set(key, file);
+          for (const key of delta.deleted) remote.delete(key);
+          nextCursor = delta.cursor;
+        } catch (error) {
+          if (!isCursorReset(error)) throw error;
+          this.state.cursor = '';
+          const full = await client.listFolder(root);
+          remote = full.files;
+          nextCursor = full.cursor;
+          nextFullList = now;
+        }
+      }
+
+      if (await this.processMoves(client, local, remote)) {
+        const full = await client.listFolder(root);
+        remote = full.files;
+        nextCursor = full.cursor;
+        nextFullList = Date.now();
+      }
+
+      const actions = planSync(local, remote, this.state);
+      this.setStatus(
+        'syncing',
+        actions.length ? `${actions.length} change${actions.length === 1 ? '' : 's'}` : 'up to date',
+      );
+
+      for (const action of actions) {
+        try {
+          const result = await this.executeAction(client, action);
+          this.applyAction(action, result);
+          await this.persistState();
+        } catch (error) {
+          if (error instanceof SkipAction) continue;
+          if (error instanceof RemoteWinsError) {
+            // The file already in Dropbox is newer: keep it locally too.
+            const download: Action = { type: 'download', key: action.key, remote: error.remote };
+            const result = await this.executeAction(client, download);
+            this.applyAction(download, result);
+            await this.persistState();
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      // Only advance the cursor after every action succeeded, so a retry sees the same delta.
+      this.state.cursor = nextCursor;
+      this.state.cursorRoot = root;
+      this.state.lastFullList = nextFullList;
+      this.state.lastSyncAt = Date.now();
+      this.lastSyncAt = this.state.lastSyncAt;
+      pruneTombstones(this.state);
+      await this.persistState();
+      this.setStatus('idle');
+      if (manual) this.notify(`Obsync: synced ${actions.length} change(s).`, true);
+    } catch (error) {
+      console.error('Obsync sync failed', error);
+      const message = error instanceof Error ? error.message : String(error);
+      const short = message.length > 60 ? message.slice(0, 60) + '…' : message;
+      this.setStatus('error', short);
+      if (error instanceof DropboxError && error.status === 401) {
+        this.notify('Obsync: token is invalid or expired. Generate a new one in the Dropbox App Console.', true);
+      } else if (error instanceof DropboxError && error.status === 403) {
+        this.notify('Obsync: token lacks permission. Check app permissions, then regenerate the token.', true);
+      } else if (error instanceof DropboxError && error.conflict) {
+        this.notify('Obsync: remote changed unexpectedly. Refreshing the file list and retrying.', true);
+      } else {
+        this.notify(`Obsync sync failed: ${message}`, manual);
+      }
+      if (error instanceof DropboxError && error.conflict) {
+        // The cached remote view missed a file. Force a full listing before retrying.
+        this.invalidateRemoteView();
+        await sleep(1500);
+        this.setStatus('queued', 'retrying…');
+        this.enqueueSync(false);
+      }
+    } finally {
+      this.running = false;
+      if (this.statusMode === 'syncing') this.setStatus('idle');
+    }
+  }
+}
+
+class ObsyncSettingTab extends PluginSettingTab {
+  constructor(app: App, private readonly plugin: ObsyncPlugin) {
+    super(app, plugin);
+  }
+
+  display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl('h2', { text: 'Obsync (Dropbox)' });
+
+    new Setting(containerEl)
+      .setName('Dropbox access token')
+      .setDesc('Token from a Dropbox app with App Folder access. The token stays in this vault.')
+      .addText((text) => {
+        text.inputEl.type = 'password';
+        text.setPlaceholder('sl.…')
+          .setValue(this.plugin.config.token)
+          .onChange(async (value) => {
+            this.plugin.config.token = value.trim();
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName('Check connection')
+      .setDesc('Verifies the token and required permissions with Dropbox.')
+      .addButton((button) => {
+        button.setButtonText('Test token').onClick(() => void this.plugin.testToken());
+      });
+
+    new Setting(containerEl)
+      .setName('Remote folder')
+      .setDesc('Folder inside the Dropbox app folder that holds this vault. Use a different folder per vault.')
+      .addText((text) => {
+        text.setPlaceholder('/obsync')
+          .setValue(this.plugin.config.remoteRoot)
+          .onChange(async (value) => {
+            this.plugin.config.remoteRoot = value.trim();
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName('Auto sync')
+      .setDesc('Sync 5 seconds after startup and ~1 second after each local change.')
+      .addToggle((toggle) => {
+        toggle.setValue(this.plugin.config.autoSync).onChange(async (value) => {
+          this.plugin.config.autoSync = value;
+          await this.plugin.saveSettings();
+        });
+      });
+  }
+}
