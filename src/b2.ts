@@ -247,7 +247,7 @@ export async function uploadFile(
 	request: B2Request,
 	id?: string,
 	blobHash?: string,
-): Promise<void> {
+): Promise<string | undefined> {
 	const response = await request({
 		url: upload.uploadUrl,
 		method: 'POST',
@@ -264,4 +264,5 @@ export async function uploadFile(
 		throw: false,
 	});
 	assertOk(response, 'B2 upload');
+	return typeof response.json?.fileId === 'string' ? response.json.fileId : undefined;
 }

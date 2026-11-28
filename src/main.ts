@@ -99,6 +99,25 @@ interface SyncFile {
 	config?: boolean;
 }
 
+interface HeadFile {
+	f: string; // B2 file ID, needed to delete without listing the bucket
+	h: string; // content SHA-1
+	i?: string; // stable file ID
+	b?: string; // blob hash for binary pointers
+}
+
+interface RemoteHead {
+	token: string;
+	changed: boolean;
+	files?: Map<string, B2RemoteFile>;
+}
+
+const remoteManifestSignature = (files: Map<string, B2RemoteFile>): string =>
+	[...files.entries()]
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([name, file]) => `${name}\u0000${file.fileId}\u0000${file.contentSha1}`)
+		.join('\u0001');
+
 const isConfigPath = (path: string): boolean => path.startsWith(CONFIG_DIR);
 const isSyncablePath = (path: string, syncConfig: boolean): boolean => {
 	if (!isConfigPath(path)) return true;
@@ -382,13 +401,33 @@ export default class BetterSyncPlugin extends Plugin {
 		auth: B2Auth,
 		bucket: B2Bucket,
 		remotePrefix: string,
-	): Promise<{ token: string; changed: boolean }> {
+	): Promise<RemoteHead> {
 		let token: string | undefined;
+		let files: Map<string, B2RemoteFile> | undefined;
 		try {
 			const data = await downloadFile(auth, bucket.bucketName, headName(remotePrefix), b2Request);
 			try {
 				const parsed = JSON.parse(new TextDecoder().decode(data));
 				if (typeof parsed?.v === 'string') token = parsed.v;
+				if (parsed?.files && typeof parsed.files === 'object') {
+					const manifest = new Map<string, B2RemoteFile>();
+					for (const [name, entry] of Object.entries(parsed.files)) {
+						const file = entry as HeadFile;
+						if (!file || typeof file.f !== 'string' || typeof file.h !== 'string') {
+							manifest.clear();
+							break;
+						}
+						manifest.set(name, {
+							fileName: name,
+							fileId: file.f,
+							contentSha1: file.h,
+							size: 0,
+							...(file.i ? { id: file.i } : {}),
+							...(file.b ? { blobHash: file.b } : {}),
+						});
+					}
+					if (manifest.size) files = manifest;
+				}
 			} catch {
 				// An unreadable head counts as a change.
 			}
@@ -396,17 +435,52 @@ export default class BetterSyncPlugin extends Plugin {
 			// A missing head counts as a change.
 		}
 		const effective = token ?? 'missing';
-		return { token: effective, changed: effective !== this.settings.headToken };
+		return {
+			token: effective,
+			changed: effective !== this.settings.headToken || !files,
+			files,
+		};
+	}
+
+	private recordUploaded(
+		files: Map<string, B2RemoteFile>,
+		name: string,
+		data: ArrayBuffer,
+		hash: string,
+		fileId?: string,
+		id?: string,
+		blobHash?: string,
+	): void {
+		files.set(name, {
+			fileName: name,
+			fileId: fileId ?? files.get(name)?.fileId ?? '',
+			contentSha1: hash,
+			size: data.byteLength,
+			...(id ? { id } : {}),
+			...(blobHash ? { blobHash } : {}),
+		});
 	}
 
 	private async writeRemoteHead(
 		upload: B2UploadAuth,
 		remotePrefix: string,
 		token: string,
+		files: Map<string, B2RemoteFile>,
 	): Promise<void> {
-		const data = new TextEncoder().encode(JSON.stringify({ v: token })).buffer as ArrayBuffer;
+		const manifest: Record<string, HeadFile> = {};
+		const head = headName(remotePrefix);
+		for (const [name, file] of files) {
+			if (name === head || !file.fileId) continue;
+			manifest[name] = {
+				f: file.fileId,
+				h: file.contentSha1,
+				...(file.id ? { i: file.id } : {}),
+				...(file.blobHash ? { b: file.blobHash } : {}),
+			};
+		}
+		const data = new TextEncoder().encode(JSON.stringify({ v: token, files: manifest })).buffer as ArrayBuffer;
 		const hash = await sha1Hex(data);
-		await uploadFile(upload, headName(remotePrefix), data, hash, b2Request);
+		await uploadFile(upload, head, data, hash, b2Request);
 	}
 
 	private async hasLocalChanges(): Promise<boolean> {
@@ -476,9 +550,13 @@ export default class BetterSyncPlugin extends Plugin {
 		if (localChanges) this.log('Local changes detected; syncing');
 
 		const previouslyKnown = new Set(this.settings.knownRemotePaths);
+		const forceList = this.settings.syncedAt === 0;
 
 		this.log('Reading remote file list');
-		const remoteFiles = await listRemoteFiles(auth, bucket.bucketId, remotePrefix, b2Request);
+		const remoteFiles = head.files && !forceList
+			? head.files
+			: await listRemoteFiles(auth, bucket.bucketId, remotePrefix, b2Request);
+		const initialManifest = remoteManifestSignature(remoteFiles);
 		this.log(`Remote file list: ${remoteFiles.size} files`);
 		this.log('Preparing upload');
 		const upload = await getUploadUrl(auth, bucket.bucketId, b2Request);
@@ -568,11 +646,13 @@ export default class BetterSyncPlugin extends Plugin {
 					}
 					let didUpload = false;
 					if (cr.hash !== cr.remoteHash) {
-						await uploadFile(upload, remoteName, cr.data, cr.hash, b2Request, id);
+						const fileId = await uploadFile(upload, remoteName, cr.data, cr.hash, b2Request, id);
+						this.recordUploaded(remoteFiles, remoteName, cr.data, cr.hash, fileId, id);
 						didUpload = true;
 					}
 					if (cr.sidecarHash !== cr.remoteSidecarHash) {
-						await uploadFile(upload, cr.sidecarName, cr.sidecarData, cr.sidecarHash, b2Request);
+						const fileId = await uploadFile(upload, cr.sidecarName, cr.sidecarData, cr.sidecarHash, b2Request);
+						this.recordUploaded(remoteFiles, cr.sidecarName, cr.sidecarData, cr.sidecarHash, fileId);
 						didUpload = true;
 					}
 					if (didUpload) {
@@ -601,7 +681,8 @@ export default class BetterSyncPlugin extends Plugin {
 					) ? hash : undefined;
 					const pointer = new TextEncoder().encode(JSON.stringify({ b: hash })).buffer as ArrayBuffer;
 					const pointerHash = await sha1Hex(pointer);
-					await uploadFile(upload, remoteName, pointer, pointerHash, b2Request, id, hash);
+					const fileId = await uploadFile(upload, remoteName, pointer, pointerHash, b2Request, id, hash);
+					this.recordUploaded(remoteFiles, remoteName, pointer, pointerHash, fileId, id, hash);
 					uploadedBlobPaths.push({ name: remoteName, hash });
 					const oldBlob = remoteFile?.blobHash;
 					if (oldBlob && oldBlob !== hash) {
@@ -610,7 +691,8 @@ export default class BetterSyncPlugin extends Plugin {
 						);
 					}
 				} else {
-					await uploadFile(upload, remoteName, data, hash, b2Request, id);
+					const fileId = await uploadFile(upload, remoteName, data, hash, b2Request, id);
+					this.recordUploaded(remoteFiles, remoteName, data, hash, fileId, id);
 				}
 				appendOp(ownLog, 'put', id, { path: file.path, hash });
 				syncedHashes[id] = hash;
@@ -663,7 +745,10 @@ export default class BetterSyncPlugin extends Plugin {
 				remoteFiles.delete(remoteName);
 				if (!oldId && remoteFile.id) delete syncedHashes[remoteFile.id];
 				const sidecar = oldId ? remoteFiles.get(crdtSidecarName(remotePrefix, oldId)) : undefined;
-				if (sidecar) await deleteFile(auth, sidecar.fileName, sidecar.fileId, b2Request);
+				if (sidecar) {
+					await deleteFile(auth, sidecar.fileName, sidecar.fileId, b2Request);
+					remoteFiles.delete(sidecar.fileName);
+				}
 				if (remoteFile.blobHash) {
 					await this.deleteBlobIfUnused(
 						auth, remoteFiles, remotePrefix, remoteFile.blobHash, remoteFile.fileName, uploadedBlobPaths,
@@ -698,17 +783,18 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings.crdtDocHashes = crdtDocHashes;
 		if (ownLog.q !== opsStart) {
 			try {
-				await this.writeOpsLog(upload, remotePrefix, ownLog);
+				await this.writeOpsLog(upload, remotePrefix, ownLog, remoteFiles);
 			} catch (error) {
 				failed++;
 				const detail = error instanceof Error ? error.message : String(error);
 				this.log(`Failed to write operation log (${detail})`);
 			}
 		}
-		if (failed === 0 && (head.token === 'missing' || uploaded > 0 || deleted > 0)) {
+		const manifestChanged = !head.files || remoteManifestSignature(remoteFiles) !== initialManifest;
+		if (failed === 0 && (head.token === 'missing' || uploaded > 0 || deleted > 0 || manifestChanged)) {
 			const token = randomUUID();
 			try {
-				await this.writeRemoteHead(upload, remotePrefix, token);
+				await this.writeRemoteHead(upload, remotePrefix, token, remoteFiles);
 				this.settings.headToken = token;
 			} catch (error) {
 				failed++;
@@ -773,9 +859,12 @@ export default class BetterSyncPlugin extends Plugin {
 		if (localChanges) this.log('Local changes detected; syncing');
 
 		const previouslyKnown = new Set(this.settings.knownRemotePaths);
+		const forceList = this.settings.syncedAt === 0;
 
 		this.log('Reading remote file list');
-		const remoteFiles = await listRemoteFiles(auth, bucket.bucketId, remotePrefix, b2Request);
+		const remoteFiles = head.files && !forceList
+			? head.files
+			: await listRemoteFiles(auth, bucket.bucketId, remotePrefix, b2Request);
 		this.log(`Remote file list: ${remoteFiles.size} files`);
 		this.log('Downloading files');
 
@@ -942,8 +1031,21 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings.crdtDocs = crdtDocs;
 		this.settings.crdtDocHashes = crdtDocHashes;
 		if (failed === 0) {
-			this.settings.headToken = head.token;
-			this.settings.syncedAt = Date.now();
+			if (!head.files) {
+				const token = head.token === 'missing' ? randomUUID() : head.token;
+				try {
+					const upload = await getUploadUrl(auth, bucket.bucketId, b2Request);
+					await this.writeRemoteHead(upload, remotePrefix, token, remoteFiles);
+					this.settings.headToken = token;
+				} catch (error) {
+					failed++;
+					const detail = error instanceof Error ? error.message : String(error);
+					this.log(`Failed to write remote head (${detail})`);
+				}
+			} else {
+				this.settings.headToken = head.token;
+			}
+			this.settings.syncedAt = failed > 0 ? 0 : Date.now();
 		} else {
 			// Failures keep the old head and force a full retry on the next run.
 			this.settings.syncedAt = 0;
@@ -1065,7 +1167,8 @@ export default class BetterSyncPlugin extends Plugin {
 	): Promise<boolean> {
 		const name = blobName(remotePrefix, hash);
 		if (remoteFiles.has(name) || uploadedBlobs.has(hash)) return false;
-		await uploadFile(upload, name, data, hash, b2Request);
+		const fileId = await uploadFile(upload, name, data, hash, b2Request);
+		this.recordUploaded(remoteFiles, name, data, hash, fileId);
 		uploadedBlobs.add(hash);
 		return true;
 	}
@@ -1094,10 +1197,13 @@ export default class BetterSyncPlugin extends Plugin {
 		upload: B2UploadAuth,
 		remotePrefix: string,
 		log: OpsLog,
+		remoteFiles: Map<string, B2RemoteFile>,
 	): Promise<void> {
+		const name = opsLogName(remotePrefix, log.s);
 		const data = new TextEncoder().encode(serializeOps(log)).buffer as ArrayBuffer;
 		const hash = await sha1Hex(data);
-		await uploadFile(upload, opsLogName(remotePrefix, log.s), data, hash, b2Request);
+		const fileId = await uploadFile(upload, name, data, hash, b2Request);
+		this.recordUploaded(remoteFiles, name, data, hash, fileId);
 	}
 
 	private async buildCrdtText(
