@@ -2,13 +2,14 @@ import {
 	App,
 	ItemView,
 	Notice,
+	Platform,
 	Plugin,
 	PluginSettingTab,
+	requestUrl,
 	Setting,
 	TFile,
 	WorkspaceLeaf,
 } from 'obsidian';
-import { randomUUID } from 'crypto';
 import https from 'https';
 import {
 	authorizeAccount,
@@ -207,39 +208,82 @@ const parseHeadData = (data: ArrayBuffer): { token: string; files?: Map<string, 
 const contentHash = (file?: B2RemoteFile): string | undefined =>
 	file?.blobHash ?? file?.contentSha1;
 
+// Web Crypto's randomUUID is not available in every mobile WebView.
+const randomId = (): string => {
+	const webCrypto = globalThis.crypto as Crypto & { randomUUID?: () => string };
+	if (typeof webCrypto?.randomUUID === 'function') return webCrypto.randomUUID();
+	const bytes = new Uint8Array(16);
+	if (typeof webCrypto?.getRandomValues === 'function') webCrypto.getRandomValues(bytes);
+	else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+	bytes[6] = (bytes[6] & 0x0f) | 0x40;
+	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+};
+
 type TextFieldKey = 'bucket' | 'keyId' | 'applicationKey' | 'prefix';
 
-const b2Request: B2Request = (options) => new Promise((resolve, reject) => {
+// Desktop: Node's https works and avoids Obsidian's Electron transport (which B2 rejects here).
+// Uses only web-standard byte APIs so nothing depends on the Node Buffer global.
+const nodeRequest: B2Request = (options) => new Promise((resolve, reject) => {
 	const body = options.body === undefined
 		? undefined
 		: typeof options.body === 'string'
-			? Buffer.from(options.body)
-			: Buffer.from(new Uint8Array(options.body));
+			? new TextEncoder().encode(options.body)
+			: new Uint8Array(options.body);
 	const request = https.request(options.url, {
 		method: options.method,
 		headers: {
 			...options.headers,
-			...(body ? { 'Content-Length': body.length } : {}),
+			...(body ? { 'Content-Length': String(body.length) } : {}),
 		},
 	}, (response) => {
-		const chunks: Buffer[] = [];
-		response.on('data', (chunk: Buffer) => chunks.push(chunk));
+		const chunks: Uint8Array[] = [];
+		response.on('data', (chunk: Uint8Array) => chunks.push(chunk));
 		response.on('end', () => {
-			const buffer = Buffer.concat(chunks);
-			const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+			const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+			const bytes = new Uint8Array(total);
+			let offset = 0;
+			for (const chunk of chunks) {
+				bytes.set(chunk, offset);
+				offset += chunk.length;
+			}
 			let json: unknown = {};
 			try {
-				json = JSON.parse(buffer.toString('utf8'));
+				json = JSON.parse(new TextDecoder().decode(bytes));
 			} catch {
 				// Keep an empty object for a non-JSON response.
 			}
-			resolve({ status: response.statusCode ?? 0, json, arrayBuffer });
+			resolve({ status: response.statusCode ?? 0, json, arrayBuffer: bytes.buffer });
 		});
 	});
 	request.on('error', reject);
 	if (body) request.write(body);
 	request.end();
 });
+
+// Mobile: Node APIs are unavailable, so use Obsidian's cross-platform requestUrl.
+const webRequest: B2Request = async (options) => {
+	const response = await requestUrl({
+		url: options.url,
+		method: options.method,
+		headers: options.headers,
+		body: options.body,
+		throw: false,
+	});
+	let json: unknown = {};
+	try {
+		json = response.json ?? (response.text ? JSON.parse(response.text) : {});
+	} catch {
+		// Keep an empty object for a non-JSON response.
+	}
+	return { status: response.status, json, arrayBuffer: response.arrayBuffer };
+};
+
+const b2Request: B2Request = (options) =>
+	!Platform.isMobileApp && typeof https?.request === 'function'
+		? nodeRequest(options)
+		: webRequest(options);
 
 type LogLevel = 'success' | 'failed' | 'info';
 
@@ -269,8 +313,9 @@ const formatLogLine = (message: string): LogLine => {
 		return success(`${path} was deleted${rest.includes('conflict copy:') ? '. there is a conflict copy.' : ''}`);
 	}
 	if (message.startsWith('Conflict copy: ')) return success(`conflict copy created: ${logPath(message, 'Conflict copy: ')}`);
-	if (message.startsWith('Upload complete:') || message.startsWith('Download complete:')
-		|| message === 'Compaction complete' || message.startsWith('B2 connection OK')) return success(message);
+	if (message.startsWith('Sync complete:') || message.startsWith('Upload complete:')
+		|| message.startsWith('Download complete:') || message === 'Compaction complete'
+		|| message.startsWith('B2 connection OK')) return success(message);
 
 	const failure = (message: string, prefix: string, action: string): LogLine => {
 		const rest = logPath(message, prefix);
@@ -416,11 +461,6 @@ export default class BetterSyncPlugin extends Plugin {
 			id: 'sync-now',
 			name: 'Sync now',
 			callback: () => this.syncNow(),
-		});
-		this.addCommand({
-			id: 'download-now',
-			name: 'Download from B2',
-			callback: () => this.downloadNow(),
 		});
 		this.addCommand({
 			id: 'show-sync-panel',
@@ -677,7 +717,7 @@ export default class BetterSyncPlugin extends Plugin {
 			this.log(`Compacted operation log: ${ownLog.o.length - compacted.o.length} operations removed`);
 		}
 		const next = await this.writeRemoteHead(
-			upload, remotePrefix, this.settings.opsSite, randomUUID(), remoteFiles, head.sources,
+			upload, remotePrefix, this.settings.opsSite, randomId(), remoteFiles, head.sources,
 		);
 		this.settings.headToken = next.token;
 		this.settings.lastCompactedAt = Date.now();
@@ -713,6 +753,32 @@ export default class BetterSyncPlugin extends Plugin {
 	}
 
 	async syncNow(): Promise<void> {
+		if (this.syncing) return;
+		this.setSyncing(true);
+		try {
+			// Upload first so local edits are never overwritten by incoming remote data.
+			const up = await this.uploadVaultToB2();
+			if (up.failed > 0) throw new Error(`${up.failed} file(s) could not be uploaded; download skipped to protect local changes.`);
+			// Force the download pass: the upload pass records the new head token, so it would
+			// otherwise think there is nothing to do and leave remote-only files behind.
+			const down = up.headSkipped
+				? { downloaded: 0, deleted: 0, skipped: 0, failed: 0 }
+				: await this.downloadFromB2(true);
+			const message = `Sync complete: ${up.uploaded + down.downloaded} transferred, ${up.deleted + down.deleted} deleted, ${up.skipped + down.skipped} unchanged, ${up.failed + down.failed} failed`;
+			this.log(message);
+			new Notice(`BetterSync: ${message}`);
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			const message = `Sync failed: ${detail}`;
+			this.log(message);
+			new Notice(`BetterSync: ${message}`);
+		} finally {
+			this.setSyncing(false);
+		}
+	}
+
+	// Kept for callers/tests that want the upload half only.
+	async uploadNow(): Promise<void> {
 		if (this.syncing) return;
 		this.setSyncing(true);
 		try {
@@ -780,9 +846,13 @@ export default class BetterSyncPlugin extends Plugin {
 		const ownLog = this.ownOpsLog(opsLogs);
 		if (!opsLogs.includes(ownLog)) opsLogs.push(ownLog);
 		const opsStart = ownLog.q;
+		const deletes = this.remoteDeletes(opsLogs);
+		// A tombstone is authoritative: remove stale manifest entries before deciding
+		// what to upload, otherwise this device re-PUTs the file and resurrects it.
+		this.pruneDeletedRemoteFiles(remoteFiles, deletes, remotePrefix);
 		const appliedDeletes = await this.applyRemoteDeletes(
 			remoteFiles, localFiles, fileIds, syncedHashes, crdtDocs, crdtDocHashes,
-			currentPaths, this.remoteDeletes(opsLogs),
+			currentPaths, deletes,
 		);
 		deleted += appliedDeletes.deleted;
 		failed += appliedDeletes.failed;
@@ -818,7 +888,7 @@ export default class BetterSyncPlugin extends Plugin {
 						appendOp(ownLog, 'move', id, { path: file.path, from: oldPath, hash });
 						this.log(`Renamed: ${oldPath} -> ${file.path}`);
 					} else {
-						id = randomUUID();
+						id = randomId();
 						fileIds[file.path] = id;
 					}
 				}
@@ -838,6 +908,12 @@ export default class BetterSyncPlugin extends Plugin {
 				const baseline = syncedHashes[id];
 				const conflict = Boolean(remoteFile && baseline
 					&& hash !== baseline && remoteHash !== baseline);
+				// Only the remote side changed. Leave it alone; the download pass will apply it.
+				if (remoteFile && baseline && hash === baseline && remoteHash !== baseline) {
+					skipped++;
+					currentPaths.add(file.path);
+					continue;
+				}
 				if (textNote && (crdtReady || !conflict)) {
 					const cr = await this.buildCrdtText(
 						auth, bucket, remoteFiles, remotePrefix, remoteName, id,
@@ -996,7 +1072,7 @@ export default class BetterSyncPlugin extends Plugin {
 		const manifestChanged = !head.files || remoteManifestSignature(remoteFiles) !== initialManifest;
 		if (failed === 0 && (head.token === 'missing' || head.legacyOnly
 			|| uploaded > 0 || deleted > 0 || manifestChanged)) {
-			const token = randomUUID();
+			const token = randomId();
 			try {
 				const next = await this.writeRemoteHead(
 					upload, remotePrefix, this.settings.opsSite, token, remoteFiles, head.sources,
@@ -1036,7 +1112,7 @@ export default class BetterSyncPlugin extends Plugin {
 		}
 	}
 
-	private async downloadFromB2(): Promise<{ downloaded: number; deleted: number; skipped: number; failed: number; headSkipped?: boolean }> {
+	private async downloadFromB2(force = false): Promise<{ downloaded: number; deleted: number; skipped: number; failed: number; headSkipped?: boolean }> {
 		const auth = await authorizeAccount(this.settings, b2Request);
 		const bucket = await findBucket(auth, this.settings.bucket, b2Request);
 		if (!bucket) {
@@ -1049,7 +1125,7 @@ export default class BetterSyncPlugin extends Plugin {
 		let head = await this.readRemoteHead(auth, bucket, remotePrefix);
 		head = await this.compactIfDue(auth, bucket, remotePrefix, head);
 		const localChanges = !head.changed && await this.hasLocalChanges();
-		if (!head.changed && !localChanges) {
+		if (!force && !head.changed && !localChanges) {
 			this.log('Remote head unchanged; sync skipped');
 			return { downloaded: 0, deleted: 0, skipped: 0, failed: 0, headSkipped: true };
 		}
@@ -1077,9 +1153,11 @@ export default class BetterSyncPlugin extends Plugin {
 		let failed = 0;
 
 		const opsLogs = await this.readOpsLogs(auth, bucket, remoteFiles, remotePrefix);
+		const deletes = this.remoteDeletes(opsLogs);
+		this.pruneDeletedRemoteFiles(remoteFiles, deletes, remotePrefix);
 		const appliedDeletes = await this.applyRemoteDeletes(
 			remoteFiles, localFiles, fileIds, syncedHashes, crdtDocs, crdtDocHashes,
-			currentPaths, this.remoteDeletes(opsLogs),
+			currentPaths, deletes,
 		);
 		deleted += appliedDeletes.deleted;
 		failed += appliedDeletes.failed;
@@ -1132,7 +1210,7 @@ export default class BetterSyncPlugin extends Plugin {
 					localData = await this.readLocalFile(file);
 					localHash = await sha1Hex(localData);
 					if (localHash === remoteHash) {
-						const id = remoteFile.id ?? fileIds[localPath] ?? randomUUID();
+						const id = remoteFile.id ?? fileIds[localPath] ?? randomId();
 						const sidecarName = crdtSidecarName(remotePrefix, id);
 						const sidecar = remoteFiles.get(sidecarName);
 						if (isTextNote(localPath) && sidecar && !crdtDocs[id]) {
@@ -1147,13 +1225,19 @@ export default class BetterSyncPlugin extends Plugin {
 					}
 				}
 
-				const id = remoteFile.id ?? fileIds[localPath] ?? randomUUID();
+				const id = remoteFile.id ?? fileIds[localPath] ?? randomId();
 				const sidecarName = crdtSidecarName(remotePrefix, id);
 				const crdtReady = Boolean(crdtDocs[id] && remoteFiles.has(sidecarName));
 				const textNote = !file?.config && isTextNote(localPath);
 				const baseline = syncedHashes[id];
 				const conflict = Boolean(file && localData && localHash && baseline
 					&& localHash !== baseline && remoteHash !== baseline);
+				// Only the local side changed. Leave it alone; the upload pass already sent it.
+				if (file && localData && localHash && baseline
+					&& localHash !== baseline && remoteHash === baseline) {
+					skipped++;
+					continue;
+				}
 
 				if (textNote && (crdtReady || !conflict)) {
 					const cr = await this.buildCrdtText(
@@ -1229,7 +1313,7 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings.crdtDocHashes = crdtDocHashes;
 		if (failed === 0) {
 			if (!head.files || head.legacyOnly) {
-				const token = randomUUID();
+				const token = randomId();
 				try {
 					const upload = await getUploadUrl(auth, bucket.bucketId, b2Request);
 					const next = await this.writeRemoteHead(
@@ -1287,6 +1371,22 @@ export default class BetterSyncPlugin extends Plugin {
 			deletes.set(op.id, op);
 		}
 		return deletes;
+	}
+
+	// A deleted ID must never survive in a stale head manifest. Otherwise a device
+	// that has not seen the tombstone will treat the old entry as proof the file
+	// still exists, upload it again with the same ID, and supersede the delete.
+	private pruneDeletedRemoteFiles(
+		remoteFiles: Map<string, B2RemoteFile>,
+		deletes: Map<string, Op>,
+		remotePrefix: string,
+	): void {
+		if (!deletes.size) return;
+		for (const [name, file] of remoteFiles) {
+			if (!file.id || !deletes.has(file.id)) continue;
+			remoteFiles.delete(name);
+			remoteFiles.delete(crdtSidecarName(remotePrefix, file.id));
+		}
 	}
 
 	private async applyRemoteDeletes(
@@ -1531,11 +1631,11 @@ export default class BetterSyncPlugin extends Plugin {
 	async loadSettings(): Promise<void> {
 		this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
 		if (!this.settings.crdtSite) {
-			this.settings.crdtSite = randomUUID();
+			this.settings.crdtSite = randomId();
 			await this.saveSettings();
 		}
 		if (!this.settings.opsSite) {
-			this.settings.opsSite = randomUUID();
+			this.settings.opsSite = randomId();
 			await this.saveSettings();
 		}
 	}

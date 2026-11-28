@@ -1,7 +1,45 @@
 // Minimal Obsidian API surface used by the plugin at runtime, for adapter tests.
 
 export const notices = [];
+export const Platform = {
+	isDesktop: false,
+	isMobile: true,
+	isDesktopApp: false,
+	isMobileApp: true,
+};
 const dataStore = new Map();
+let requestUrlHandler = null;
+
+export function setRequestUrlHandler(handler) {
+	requestUrlHandler = handler;
+}
+
+export async function requestUrl(options) {
+	if (!requestUrlHandler) throw new Error('No request handler configured');
+	const body = options.body === undefined
+		? undefined
+		: typeof options.body === 'string'
+			? options.body
+			: new TextDecoder().decode(options.body);
+	const bodyBuffer = Buffer.from(options.body ?? '');
+	const entry = {
+		url: options.url,
+		method: options.method ?? 'GET',
+		headers: options.headers ?? {},
+		body,
+		buffer: bodyBuffer,
+	};
+	const result = await requestUrlHandler(entry);
+	const arrayBuffer = result.arrayBuffer
+		?? new TextEncoder().encode(JSON.stringify(result.json ?? {})).buffer;
+	return {
+		status: result.status,
+		json: result.json ?? {},
+		arrayBuffer,
+		text: new TextDecoder().decode(arrayBuffer),
+		headers: {},
+	};
+}
 
 export class Notice {
 	constructor(message) {

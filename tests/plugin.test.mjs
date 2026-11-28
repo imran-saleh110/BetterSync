@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
-import https from 'node:https';
 import test from 'node:test';
 import { build } from 'esbuild';
 
@@ -48,40 +46,6 @@ const setRequestHandler = (handler) => {
 	requests.length = 0;
 };
 
-https.request = (url, optionsOrCallback, maybeCallback) => {
-	const options = typeof optionsOrCallback === 'function' ? {} : optionsOrCallback;
-	const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback;
-	const target = typeof url === 'string' ? url : `${url.protocol}//${url.host}${url.pathname}${url.search}`;
-	const request = new EventEmitter();
-	const bodyChunks = [];
-	request.write = (chunk) => bodyChunks.push(chunk);
-	request.end = async () => {
-		if (!requestHandler) throw new Error('No request handler configured');
-		const buffer = Buffer.concat(bodyChunks);
-		const body = buffer.toString();
-		const entry = {
-			url: target,
-			method: options.method ?? 'GET',
-			headers: options.headers ?? {},
-			body,
-			buffer,
-		};
-		if (!isHeadRequest(entry)) requests.push(entry);
-		const result = await requestHandler(entry);
-		const response = new EventEmitter();
-		response.statusCode = result.status;
-		callback(response);
-		queueMicrotask(() => {
-			const payload = result.arrayBuffer
-				? Buffer.from(result.arrayBuffer)
-				: Buffer.from(JSON.stringify(result.json ?? {}));
-			response.emit('data', payload);
-			response.emit('end');
-		});
-	};
-	return request;
-};
-
 await build({
 	entryPoints: ['src/crdt.ts'],
 	outfile: 'tests/.build/crdt-for-plugin.js',
@@ -94,8 +58,22 @@ await build({
 const { createDoc, applyLocalText, serializeDoc, renderText } =
 	await import('./.build/crdt-for-plugin.js');
 
-const { BetterSyncPlugin, notices, TFile, makeApp, makeManifest, VIEW_TYPE_BETTERSYNC } =
+const { BetterSyncPlugin, notices, setRequestUrlHandler, TFile, makeApp, makeManifest, VIEW_TYPE_BETTERSYNC } =
 	await import('./.build/plugin.js');
+
+setRequestUrlHandler(async (options) => {
+	if (!requestHandler) throw new Error('No request handler configured');
+	const buffer = options.buffer ?? Buffer.from(options.body ?? '');
+	const entry = {
+		url: options.url,
+		method: options.method ?? 'GET',
+		headers: options.headers ?? {},
+		body: buffer.toString(),
+		buffer,
+	};
+	if (!isHeadRequest(entry)) requests.push(entry);
+	return requestHandler(entry);
+});
 
 const makePlugin = async (id = 'bettersync') => {
 	const plugin = new BetterSyncPlugin(makeApp(), { ...makeManifest(), id });
@@ -172,9 +150,10 @@ const makeMemoryB2 = (initial = []) => {
 		}
 		if (options.url === 'https://upload.example') {
 			const name = options.headers['X-Bz-File-Name'].split('/').map(decodeURIComponent).join('/');
+			const fileId = `file-${nextFileId++}`;
 			files.set(name, {
 				data: toArrayBuffer(options.buffer ?? options.body),
-				fileId: `file-${nextFileId++}`,
+				fileId,
 				...(options.headers['X-Bz-Info-betterSync-Id']
 					? { id: options.headers['X-Bz-Info-betterSync-Id'] }
 					: {}),
@@ -182,7 +161,7 @@ const makeMemoryB2 = (initial = []) => {
 					? { blobHash: options.headers['X-Bz-Info-betterSync-Blob'] }
 					: {}),
 			});
-			return { status: 200, json: { fileId: 'file-id' } };
+			return { status: 200, json: { fileId } };
 		}
 		if (options.url.startsWith('https://download.example/file/test-bucket/')) {
 			const encoded = options.url.slice('https://download.example/file/test-bucket/'.length);
@@ -215,12 +194,11 @@ const configurePlugin = (plugin, prefix = 'bettersync') => {
 test('plugin registers ribbon, command, view and settings on load', async () => {
 	const plugin = await makePlugin();
 	assert.equal(plugin.ribbonIcons.length, 1);
-	assert.equal(plugin.commands.length, 5);
+	assert.equal(plugin.commands.length, 4);
 	assert.equal(plugin.commands[0].id, 'sync-now');
-	assert.equal(plugin.commands[1].id, 'download-now');
-	assert.equal(plugin.commands[2].id, 'show-sync-panel');
-	assert.equal(plugin.commands[3].id, 'test-b2-connection');
-	assert.equal(plugin.commands[4].id, 'compact-now');
+	assert.equal(plugin.commands[1].id, 'show-sync-panel');
+	assert.equal(plugin.commands[2].id, 'test-b2-connection');
+	assert.equal(plugin.commands[3].id, 'compact-now');
 	assert.equal(plugin.views[0].type, VIEW_TYPE_BETTERSYNC);
 	assert.equal(plugin.settingTabs.length, 1);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('aria-label'), 'BetterSync: idle');
@@ -335,7 +313,7 @@ test('syncNow uploads changed files and skips unchanged ones', async () => {
 		{ path: 'new.txt', data: new TextEncoder().encode('world').buffer },
 	);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	const uploadRequest = requests.find((request) => request.url === 'https://upload.example');
 	assert.equal(requests.length, 6);
@@ -425,7 +403,7 @@ test('syncNow preserves the stable ID when a local file is renamed', async () =>
 	renamed.stat.mtime = plugin.settings.syncedAt - 1_000;
 	plugin.app.vault.files.push(renamed);
 
-	await plugin.commands.find((entry) => entry.id === 'sync-now').callback();
+	await plugin.uploadNow();
 
 	const uploadRequest = requests.find((request) => request.url === 'https://upload.example');
 	const deleteRequest = requests.find((request) => request.url.endsWith('b2_delete_file_version'));
@@ -454,7 +432,7 @@ test('syncNow gives a fresh copy its own ID when the original was deleted before
 	copy.stat.mtime = plugin.settings.syncedAt + 1_000;
 	plugin.app.vault.files.push(copy);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 1 deleted, 0 unchanged, 0 failed']);
 	const copyId = b2.files.get('bettersync/copy.txt')?.id;
@@ -487,7 +465,7 @@ test('syncNow keeps the original ID on a rename when another copy is new', async
 	renamed.stat.mtime = plugin.settings.syncedAt - 1_000;
 	plugin.app.vault.files.push(copy, renamed);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 2 uploaded, 1 deleted, 0 unchanged, 0 failed']);
 	const copyId = b2.files.get('bettersync/copy.txt')?.id;
@@ -519,7 +497,7 @@ test('downloadNow creates a copied file from B2 with its own stable ID', async (
 	plugin.settings.syncedHashes = { 'stable-note': hashBytes(text('base')) };
 	plugin.app.vault.files.push(new TFile('note.txt', text('base')));
 
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 1 unchanged, 0 failed']);
 	const copy = plugin.app.vault.files.find((file) => file.path === 'copy.txt');
@@ -587,7 +565,7 @@ test('syncNow creates a local conflict copy when both sides changed', async () =
 	plugin.settings.syncedHashes = { 'stable-id': baseHash };
 	plugin.app.vault.files.push(new TFile('note.txt', localData));
 
-	await plugin.commands.find((entry) => entry.id === 'sync-now').callback();
+	await plugin.uploadNow();
 
 	const uploadRequest = requests.find((request) => request.url === 'https://upload.example');
 	assert.equal(Buffer.from(uploadRequest.body).toString(), 'local');
@@ -660,8 +638,7 @@ test('syncNow deletes known remote files that were removed locally', async () =>
 	plugin.settings.knownRemoteScope = 'test-bucket/bettersync';
 	plugin.app.vault.files.push(new TFile('same.txt', hello));
 
-	const command = plugin.commands.find((entry) => entry.id === 'sync-now');
-	await command.callback();
+	await plugin.uploadNow();
 
 	const deleteRequests = requests.filter((request) => request.url.endsWith('b2_delete_file_version'));
 	assert.equal(deleteRequests.length, 1);
@@ -732,8 +709,7 @@ test('syncNow clears the index when the bucket or prefix changes', async () => {
 	plugin.settings.syncedHashes = { 'stale-id': helloHash };
 	plugin.app.vault.files.push(new TFile('same.txt', hello));
 
-	const command = plugin.commands.find((entry) => entry.id === 'sync-now');
-	await command.callback();
+	await plugin.uploadNow();
 
 	assert.equal(requests.some((request) => request.url.endsWith('b2_delete_file_version')), false);
 	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.txt']);
@@ -796,8 +772,7 @@ test('downloadNow restores missing and changed files and skips unchanged ones', 
 		new TFile('changed.txt', new TextEncoder().encode('hello').buffer),
 	);
 
-	const command = plugin.commands.find((entry) => entry.id === 'download-now');
-	await command.callback();
+	await plugin.downloadNow();
 
 	assert.equal(requests.length, 6);
 	assert.deepEqual(notices, ['BetterSync: Download complete: 2 downloaded, 0 deleted, 1 unchanged, 0 failed']);
@@ -871,7 +846,7 @@ test('downloadNow renames a local file when B2 reports its stable ID at a new pa
 	plugin.settings.fileIds = { 'old.txt': 'stable-id' };
 	plugin.app.vault.files.push(new TFile('old.txt', hello));
 
-	await plugin.commands.find((entry) => entry.id === 'download-now').callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['new.txt']);
 	assert.equal(Buffer.from(plugin.app.vault.files[0].data).toString(), 'hello');
@@ -933,7 +908,7 @@ test('downloadNow creates a local conflict copy when both sides changed', async 
 	plugin.settings.syncedHashes = { 'stable-id': baseHash };
 	plugin.app.vault.files.push(new TFile('note.txt', localData));
 
-	await plugin.commands.find((entry) => entry.id === 'download-now').callback();
+	await plugin.downloadNow();
 
 	assert.equal(Buffer.from(plugin.app.vault.files.find((file) => file.path === 'note.txt').data).toString(), 'remote');
 	const conflict = plugin.app.vault.files.find((file) => file.path.includes('conflict from local'));
@@ -1000,8 +975,7 @@ test('downloadNow deletes only previously known files that disappeared from B2',
 		new TFile('unrelated.txt', hello),
 	);
 
-	const command = plugin.commands.find((entry) => entry.id === 'download-now');
-	await command.callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['same.txt', 'gone.txt', 'unrelated.txt']);
 	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.txt', 'gone.txt']);
@@ -1009,7 +983,7 @@ test('downloadNow deletes only previously known files that disappeared from B2',
 
 	remoteNames = ['same.txt'];
 	notices.length = 0;
-	await command.callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 1 deleted, 1 unchanged, 0 failed']);
 	assert.ok(plugin.logs.includes('Deleted: gone.txt'));
@@ -1064,8 +1038,7 @@ test('downloadNow clears the index when the bucket or prefix changes', async () 
 	plugin.settings.syncedHashes = { 'stale-id': helloHash };
 	plugin.app.vault.files.push(new TFile('old.txt', hello), new TFile('same.txt', hello));
 
-	const command = plugin.commands.find((entry) => entry.id === 'download-now');
-	await command.callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['old.txt', 'same.txt']);
 	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.txt']);
@@ -1180,7 +1153,7 @@ test('syncNow bootstraps a CRDT sidecar for a text note and repeats as a no-op',
 	plugin.settings.syncedHashes = { 'stable-id': hashOf('base') };
 	plugin.app.vault.files.push({ path: 'note.md', data: text('base') });
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(b2.files.size, 4);
@@ -1191,7 +1164,7 @@ test('syncNow bootstraps a CRDT sidecar for a text note and repeats as a no-op',
 	assert.equal(plugin.settings.crdtDocHashes['stable-id'], hashOf(plugin.settings.crdtDocs['stable-id']));
 
 	notices.length = 0;
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 1 unchanged, 0 failed']);
 	assert.equal(b2.files.size, 4);
 
@@ -1213,17 +1186,17 @@ test('syncNow merges simultaneous edits to a shared text note', async () => {
 	}
 
 	// One bootstraps the shared CRDT state on B2.
-	await one.commands[0].callback();
+	await one.uploadNow();
 	// Two downloads the sidecar even though its note is unchanged.
-	await two.commands[1].callback();
+	await two.downloadNow();
 	assert.ok(two.settings.crdtDocs['stable-id']);
 
 	// Both edit at the same time without seeing the other's change.
 	one.app.vault.files[0].data = text('line from A\nbase');
 	two.app.vault.files[0].data = text('base\nline from B');
 
-	await one.commands[0].callback();
-	await two.commands[0].callback();
+	await one.uploadNow();
+	await two.uploadNow();
 
 	const merged = 'line from A\nbase\nline from B';
 	assert.equal(readText(two.app.vault.files[0].data), merged);
@@ -1246,7 +1219,7 @@ test('syncNow falls back to a conflict copy for text notes with no CRDT sidecar'
 	plugin.settings.syncedHashes = { 'stable-id': hashOf('base') };
 	plugin.app.vault.files.push({ path: 'note.md', data: text('local') });
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	const conflict = plugin.app.vault.files.find((file) => file.path.includes('(conflict from B2'));
 	assert.ok(conflict);
@@ -1268,7 +1241,7 @@ test('downloadNow restores a missing text note from its CRDT sidecar', async () 
 	source.settings.fileIds = { 'note.md': 'stable-id' };
 	source.settings.syncedHashes = { 'stable-id': hashOf('shared text') };
 	source.app.vault.files.push({ path: 'note.md', data: text('shared text') });
-	await source.commands[0].callback();
+	await source.uploadNow();
 	const sidecar = source.settings.crdtDocs['stable-id'];
 
 	const b2 = makeMemoryB2([
@@ -1279,7 +1252,7 @@ test('downloadNow restores a missing text note from its CRDT sidecar', async () 
 	notices.length = 0;
 	const plugin = await makePlugin('crdt-restore');
 	configurePlugin(plugin);
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	const restored = plugin.app.vault.files.find((file) => file.path === 'note.md');
 	assert.ok(restored);
@@ -1304,17 +1277,17 @@ test('syncNow records puts, moves and deletes in the vault operation log', async
 	tracked.stat.mtime = 0;
 	plugin.app.vault.files.push(tracked);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 	assert.equal([...b2.files.keys()].some((name) => name.startsWith('bettersync/.bettersync-ops/')), false);
 
 	await plugin.app.vault.rename(plugin.app.vault.files[0], 'moved.txt');
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	await plugin.app.vault.delete(plugin.app.vault.files[0]);
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	plugin.app.vault.files.push(new TFile('new.txt', text('fresh')));
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	const logName = [...b2.files.keys()].find((name) => name.startsWith('bettersync/.bettersync-ops/'));
 	assert.ok(logName);
@@ -1343,12 +1316,12 @@ test('downloadNow preserves an unsynced edit as a conflict copy when another vau
 	}
 
 	await one.app.vault.delete(one.app.vault.files[0]);
-	await one.commands[0].callback();
+	await one.uploadNow();
 	assert.equal(b2.files.has('bettersync/note.txt'), false);
 
 	two.app.vault.files[0].data = text('edited offline');
 	notices.length = 0;
-	await two.commands[1].callback();
+	await two.downloadNow();
 
 	const conflict = two.app.vault.files.find((file) => file.path.includes('(conflict from B2'));
 	assert.ok(conflict);
@@ -1375,11 +1348,11 @@ test('syncNow preserves an unsynced edit when another vault has already deleted 
 	}
 
 	await one.app.vault.delete(one.app.vault.files[0]);
-	await one.commands[0].callback();
+	await one.uploadNow();
 
 	two.app.vault.files[0].data = text('edited offline');
 	notices.length = 0;
-	await two.commands[0].callback();
+	await two.uploadNow();
 
 	const conflict = two.app.vault.files.find((file) => file.path.includes('(conflict from B2'));
 	assert.ok(conflict);
@@ -1391,7 +1364,7 @@ test('syncNow preserves an unsynced edit when another vault has already deleted 
 	setRequestHandler(null);
 });
 
-test('downloadNow ignores a delete operation while the file still exists on B2', async () => {
+test('downloadNow applies a delete tombstone even when a stale remote copy is still listed', async () => {
 	notices.length = 0;
 	const log = JSON.stringify({
 		s: 'other-vault',
@@ -1406,12 +1379,15 @@ test('downloadNow ignores a delete operation while the file still exists on B2',
 	const plugin = await makePlugin('ops-stale-delete');
 	configurePlugin(plugin);
 	plugin.app.vault.files.push(new TFile('note.txt', text('base')));
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hashOf('base') };
 
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
-	assert.equal(plugin.app.vault.files.some((file) => file.path === 'note.txt'), true);
+	assert.equal(plugin.app.vault.files.some((file) => file.path === 'note.txt'), false);
 	assert.equal(plugin.app.vault.files.some((file) => file.path.includes('conflict')), false);
-	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 1 unchanged, 0 failed']);
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 1 deleted, 0 unchanged, 0 failed']);
 
 	setRequestHandler(null);
 });
@@ -1427,7 +1403,7 @@ test('syncNow uploads .obsidian settings and plugin data but excludes local cred
 	plugin.app.vault.adapter.files.set('.obsidian/plugins/bettersync/data.json', text('{"secret":"local"}'));
 	plugin.app.vault.adapter.files.set('.obsidian/workspace.json', text('{"layout":{}}'));
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 2 uploaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(readText(b2.files.get('bettersync/.obsidian/app.json').data), '{"a":1}');
@@ -1437,7 +1413,7 @@ test('syncNow uploads .obsidian settings and plugin data but excludes local cred
 	assert.equal(plugin.settings.knownRemotePaths.includes('.obsidian/app.json'), true);
 
 	notices.length = 0;
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 2 unchanged, 0 failed']);
 
 	setRequestHandler(null);
@@ -1451,7 +1427,7 @@ test('downloadNow restores config files through the adapter and deletes them whe
 	configurePlugin(plugin);
 	plugin.settings.opsSite = TEST_SITE;
 
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(readText(plugin.app.vault.adapter.files.get('.obsidian/app.json')), '{"b":2}');
@@ -1464,7 +1440,7 @@ test('downloadNow restores config files through the adapter and deletes them whe
 	delete head.files['bettersync/.obsidian/app.json'];
 	b2.files.get(headName).data = text(JSON.stringify(head));
 	notices.length = 0;
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 1 deleted, 0 unchanged, 0 failed']);
 	assert.equal(plugin.app.vault.adapter.files.has('.obsidian/app.json'), false);
@@ -1484,12 +1460,12 @@ test('config files are ignored when settings sync is disabled', async () => {
 	plugin.settings.syncedHashes = { 'config-id': hashBytes(text('{"old":true}')) };
 	plugin.app.vault.adapter.files.set('.obsidian/app.json', text('{"local":true}'));
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(b2.files.has('bettersync/.obsidian/app.json'), true);
 
 	notices.length = 0;
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 	assert.deepEqual(notices, []);
 	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
 	assert.equal(readText(plugin.app.vault.adapter.files.get('.obsidian/app.json')), '{"local":true}');
@@ -1513,7 +1489,7 @@ test('syncNow keeps an unsynced config edit in a conflict copy', async () => {
 	plugin.settings.syncedHashes = { 'config-id': hashBytes(text(base)) };
 	plugin.app.vault.adapter.files.set('.obsidian/app.json', text(local));
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(readText(b2.files.get('bettersync/.obsidian/app.json').data), local);
@@ -1546,7 +1522,7 @@ test('syncNow skips remote work when the head is unchanged and nothing changed l
 	plugin.app.vault.files.push(file);
 	const before = [...b2.files.keys()];
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, []);
 	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
@@ -1577,7 +1553,7 @@ test('downloadNow skips remote work when the head is unchanged and nothing chang
 	file.stat.mtime = 0;
 	plugin.app.vault.files.push(file);
 
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual(notices, []);
 	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
@@ -1620,7 +1596,7 @@ test('periodic compaction rebuilds the head from a full listing and compacts the
 	file.stat.mtime = 0;
 	plugin.app.vault.files.push(file);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, []);
 	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
@@ -1669,7 +1645,7 @@ test('compaction waits until its interval has passed', async () => {
 	file.stat.mtime = 0;
 	plugin.app.vault.files.push(file);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, []);
 	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
@@ -1703,7 +1679,7 @@ test('the compact command rewrites the operation log and head on demand', async 
 	plugin.settings.opsSite = TEST_SITE;
 	plugin.settings.headToken = headToken;
 
-	await plugin.commands[4].callback();
+	await plugin.commands[3].callback();
 
 	assert.deepEqual(notices, []);
 	assert.ok(plugin.logs.includes('Compaction complete'));
@@ -1734,7 +1710,7 @@ test('a head without a manifest triggers one full sync to build the manifest', a
 	file.stat.mtime = 0;
 	plugin.app.vault.files.push(file);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 1 unchanged, 0 failed']);
 	assert.equal(listCount('bettersync/'), 1);
@@ -1743,7 +1719,7 @@ test('a head without a manifest triggers one full sync to build the manifest', a
 
 	notices.length = 0;
 	requests.length = 0;
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 	assert.deepEqual(notices, []);
 	assert.equal(listCount('bettersync/'), 0);
 
@@ -1770,14 +1746,14 @@ test('a legacy shared head migrates to a per-device head once', async () => {
 	file.stat.mtime = 0;
 	plugin.app.vault.files.push(file);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 1 unchanged, 0 failed']);
 	assert.ok(b2.files.has(deviceHeadName()));
 	assert.notEqual(plugin.settings.headToken, headToken);
 
 	notices.length = 0;
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 	assert.deepEqual(notices, []);
 	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
 
@@ -1810,7 +1786,7 @@ test('a local edit runs sync despite an unchanged head and bumps the head for ot
 
 	first.app.vault.files[0].data = text('from first');
 	first.app.vault.files[0].stat.mtime = Date.now() + 10_000;
-	await first.commands[0].callback();
+	await first.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.notEqual(first.settings.headToken, headToken);
@@ -1818,13 +1794,13 @@ test('a local edit runs sync despite an unchanged head and bumps the head for ot
 		first.settings.headToken);
 
 	notices.length = 0;
-	await second.commands[1].callback();
+	await second.downloadNow();
 	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(readText(second.app.vault.files[0].data), 'from first');
 	assert.equal(second.settings.headToken, first.settings.headToken);
 
 	notices.length = 0;
-	await second.commands[1].callback();
+	await second.downloadNow();
 	assert.deepEqual(notices, []);
 	assert.ok(second.logs.includes('Remote head unchanged; sync skipped'));
 
@@ -1851,7 +1827,7 @@ test('a changed head uses its manifest to download without listing the bucket', 
 	first.app.vault.files[0].data = text('from first');
 	first.app.vault.files[0].stat.mtime = Date.now() + 10_000;
 
-	await first.commands[0].callback();
+	await first.uploadNow();
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
 
 	const second = await makePlugin('manifest-reader');
@@ -1868,7 +1844,7 @@ test('a changed head uses its manifest to download without listing the bucket', 
 	requests.length = 0;
 	notices.length = 0;
 
-	await second.commands[1].callback();
+	await second.downloadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(readText(secondFile.data), 'from first');
@@ -1898,13 +1874,13 @@ test('concurrent devices keep separate heads and combine their tokens', async ()
 
 	a.app.vault.files[0].data = text('from a');
 	a.app.vault.files[0].stat.mtime = Date.now() + 10_000;
-	await a.commands[0].callback();
+	await a.uploadNow();
 	const tokenA = JSON.parse(readText(b2.files.get(deviceHeadName('device-a')).data)).v;
 	assert.equal(a.settings.headToken, tokenA);
 
 	b.app.vault.files[0].data = text('from b');
 	b.app.vault.files[0].stat.mtime = Date.now() + 20_000;
-	await b.commands[0].callback();
+	await b.uploadNow();
 	const tokenB = JSON.parse(readText(b2.files.get(deviceHeadName('device-b')).data)).v;
 	assert.equal(JSON.parse(readText(b2.files.get(deviceHeadName('device-a')).data)).v, tokenA);
 	assert.ok(b.settings.headToken.includes(tokenA));
@@ -1925,7 +1901,7 @@ test('concurrent devices keep separate heads and combine their tokens', async ()
 	requests.length = 0;
 	notices.length = 0;
 
-	await c.commands[1].callback();
+	await c.downloadNow();
 
 	assert.equal(listCount('bettersync/'), 1);
 	assert.equal(readText(cFile.data), 'from b');
@@ -1954,7 +1930,7 @@ test('a failed download keeps the old head and retries on the next run', async (
 	plugin.settings.headToken = 'head-one';
 	plugin.settings.syncedAt = Date.now();
 
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 0 unchanged, 1 failed']);
 	assert.equal(plugin.settings.headToken, 'head-one');
@@ -1962,7 +1938,7 @@ test('a failed download keeps the old head and retries on the next run', async (
 
 	setRequestHandler(b2.handler);
 	notices.length = 0;
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(listCount('bettersync/'), 1);
@@ -1971,7 +1947,7 @@ test('a failed download keeps the old head and retries on the next run', async (
 
 	plugin.app.vault.files[0].stat.mtime = 0;
 	notices.length = 0;
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 	assert.deepEqual(notices, []);
 	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
 
@@ -1993,7 +1969,7 @@ test('syncNow stores binary files as blobs and reuses them across paths', async 
 		new TFile('b.png', bytes),
 	);
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 2 uploaded, 0 deleted, 0 unchanged, 0 failed']);
 	assert.equal(b2.files.has(blobName), true);
@@ -2013,7 +1989,7 @@ test('syncNow stores binary files as blobs and reuses them across paths', async 
 	assert.equal(pointerUploads[0].headers['X-Bz-Info-betterSync-Id'], plugin.settings.fileIds['a.png']);
 
 	notices.length = 0;
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 2 unchanged, 0 failed']);
 	assert.equal([...b2.files.keys()].filter((name) => name.startsWith('bettersync/.bettersync-blobs/')).length, 1);
 
@@ -2033,7 +2009,7 @@ test('syncNow migrates an inline binary file to a blob pointer', async () => {
 	plugin.settings.syncedHashes = { 'stable-id': hash };
 	plugin.app.vault.files.push(new TFile('old.png', bytes));
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
 	const pointer = b2.files.get('bettersync/old.png');
@@ -2064,7 +2040,7 @@ test('syncNow retires an old blob when a binary file changes', async () => {
 	plugin.app.vault.files.push(file);
 	file.data = newBytes;
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.equal(b2.files.get('bettersync/one.png').blobHash, newHash);
 	assert.equal(b2.files.has(`bettersync/.bettersync-blobs/${oldHash}`), false);
@@ -2086,7 +2062,7 @@ test('downloadNow restores binary content from a blob pointer and skips it when 
 	const plugin = await makePlugin('blobs-download');
 	configurePlugin(plugin);
 
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	const file = plugin.app.vault.files.find((entry) => entry.path === 'image.png');
 	assert.ok(file);
@@ -2097,7 +2073,7 @@ test('downloadNow restores binary content from a blob pointer and skips it when 
 	assert.equal(blobDownloads.length, 1);
 
 	notices.length = 0;
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 1 unchanged, 0 failed']);
 
 	setRequestHandler(null);
@@ -2121,7 +2097,7 @@ test('syncNow removes a blob only after its last pointer is deleted', async () =
 	plugin.settings.fileIds = { 'a.png': 'id-a', 'b.png': 'id-b' };
 	plugin.settings.syncedHashes = { 'id-a': hash, 'id-b': hash };
 
-	await plugin.commands[0].callback();
+	await plugin.uploadNow();
 
 	assert.equal(b2.files.has('bettersync/a.png'), false);
 	assert.equal(b2.files.has('bettersync/b.png'), false);
@@ -2149,7 +2125,7 @@ test('downloadNow preserves an unsynced binary edit while restoring the blob', a
 	plugin.settings.syncedHashes = { 'stable-data': hashBytes(base) };
 	plugin.app.vault.files.push(new TFile('data.png', local));
 
-	await plugin.commands[1].callback();
+	await plugin.downloadNow();
 
 	const original = plugin.app.vault.files.find((entry) => entry.path === 'data.png');
 	assert.equal(readBytes(original.data).equals(Buffer.from(remote)), true);
@@ -2157,6 +2133,148 @@ test('downloadNow preserves an unsynced binary edit while restoring the blob', a
 	assert.ok(conflict);
 	assert.equal(readBytes(conflict.data).equals(Buffer.from(local)), true);
 	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('syncNow downloads remote files into an empty vault with one button', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([['bettersync/note.txt', 'hello']]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('sync-fresh-download');
+	configurePlugin(plugin);
+
+	await plugin.syncNow();
+
+	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['note.txt']);
+	assert.equal(readText(plugin.app.vault.files[0].data), 'hello');
+	assert.match(notices.at(-1), /^BetterSync: Sync complete:/);
+	assert.ok(plugin.logs.includes('Downloaded: note.txt'));
+
+	setRequestHandler(null);
+});
+
+test('syncNow uploads local changes and a second vault downloads them with one button', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2();
+	setRequestHandler(b2.handler);
+	const source = await makePlugin('sync-two-way-source');
+	configurePlugin(source);
+	source.app.vault.files.push(new TFile('local.txt', text('local')));
+	await source.syncNow();
+	assert.match(notices.at(-1), /^BetterSync: Sync complete:/);
+
+	const target = await makePlugin('sync-two-way-target');
+	configurePlugin(target);
+	await target.syncNow();
+
+	const downloaded = target.app.vault.getFiles().find((file) => file.path === 'local.txt');
+	assert.ok(downloaded);
+	assert.equal(readText(downloaded.data), 'local');
+	assert.match(notices.at(-1), /^BetterSync: Sync complete:/);
+
+	setRequestHandler(null);
+});
+
+test('syncNow downloads remote-only changes without overwriting them with the old local copy', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2();
+	setRequestHandler(b2.handler);
+	const source = await makePlugin('remote-change-source');
+	configurePlugin(source);
+	source.app.vault.files.push(new TFile('shared.txt', text('one')));
+	await source.syncNow();
+
+	const target = await makePlugin('remote-change-target');
+	configurePlugin(target);
+	await target.syncNow();
+	assert.equal(readText(target.app.vault.getFiles().find((file) => file.path === 'shared.txt').data), 'one');
+
+	const edited = source.app.vault.getFiles().find((file) => file.path === 'shared.txt');
+	edited.data = text('two');
+	edited.stat.mtime = Date.now() + 1000;
+	await source.syncNow();
+
+	notices.length = 0;
+	await target.syncNow();
+
+	assert.equal(readText(target.app.vault.getFiles().find((file) => file.path === 'shared.txt').data), 'two');
+	assert.match(notices.at(-1), /^BetterSync: Sync complete:/);
+
+	setRequestHandler(null);
+});
+
+test('a delete on one device removes the file everywhere', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2();
+	setRequestHandler(b2.handler);
+	const a = await makePlugin('delete-a');
+	configurePlugin(a);
+	a.app.vault.files.push(new TFile('shared.txt', text('hello')));
+	await a.syncNow();
+
+	const b = await makePlugin('delete-b');
+	configurePlugin(b);
+	await b.syncNow();
+	assert.ok(b.app.vault.getFiles().some((file) => file.path === 'shared.txt'));
+
+	await a.app.vault.delete(a.app.vault.getFiles().find((file) => file.path === 'shared.txt'));
+	await a.syncNow();
+	assert.equal(b2.files.has('bettersync/shared.txt'), false);
+
+	await b.syncNow();
+	assert.equal(b.app.vault.getFiles().some((file) => file.path === 'shared.txt'), false);
+	assert.equal(b2.files.has('bettersync/shared.txt'), false);
+
+	await a.syncNow();
+	assert.equal(a.app.vault.getFiles().some((file) => file.path === 'shared.txt'), false);
+
+	setRequestHandler(null);
+});
+
+test('a stale head manifest cannot resurrect a deleted file', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2();
+	setRequestHandler(b2.handler);
+	const a = await makePlugin('stale-delete-a');
+	configurePlugin(a);
+	a.app.vault.files.push(new TFile('shared.txt', text('hello')));
+	await a.syncNow();
+	const sharedId = a.settings.fileIds['shared.txt'];
+	const headKey = [...b2.files.keys()].find((key) => key.startsWith('bettersync/.bettersync-head/'));
+	assert.ok(headKey);
+	const staleHead = JSON.parse(readText(b2.files.get(headKey).data));
+
+	const b = await makePlugin('stale-delete-b');
+	configurePlugin(b);
+	await b.syncNow();
+
+	await a.app.vault.delete(a.app.vault.getFiles().find((file) => file.path === 'shared.txt'));
+	await a.syncNow();
+
+	// Put the pre-delete manifest back with a new token so B sees a stale head
+	// that still advertises the deleted file.
+	staleHead.v = 'stale-resurrection';
+	b2.files.get(headKey).data = toArrayBuffer(JSON.stringify(staleHead));
+
+	// A reloaded device has no cached CRDT doc, which would otherwise let it
+	// re-upload the note instead of noticing the delete.
+	b.settings.crdtDocs = {};
+	b.settings.crdtDocHashes = {};
+
+	const putCount = () => [...b2.files.entries()]
+		.filter(([name]) => name.startsWith('bettersync/.bettersync-ops/'))
+		.reduce((count, [, entry]) => count + JSON.parse(readText(entry.data)).o
+			.filter((op) => op.k === 'put' && op.id === sharedId).length, 0);
+	const putsBefore = putCount();
+
+	await b.syncNow();
+
+	assert.equal(b.app.vault.getFiles().some((file) => file.path === 'shared.txt'), false);
+	assert.equal(putCount(), putsBefore);
+
+	await a.syncNow();
+	assert.equal(a.app.vault.getFiles().some((file) => file.path === 'shared.txt'), false);
 
 	setRequestHandler(null);
 });
