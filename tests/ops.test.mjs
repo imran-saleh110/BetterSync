@@ -13,6 +13,7 @@ await build({
 
 const {
 	appendOp,
+	compactOpsLog,
 	createOpsLog,
 	deserializeOps,
 	latestOps,
@@ -63,4 +64,21 @@ test('superseded ignores older deletes and newer puts or moves', () => {
 	assert.equal(superseded(deleted, [deleted, laterPut]), true);
 	assert.equal(superseded(deleted, [deleted, laterPut, laterMove]), true);
 	assert.equal(superseded(newerDelete, [deleted, laterPut, laterMove, newerDelete]), false);
+});
+
+test('compactOpsLog keeps the newest operation per file and preserves the sequence', () => {
+	const log = createOpsLog('vault-a');
+	const first = appendOp(log, 'put', 'one', { path: 'old.md', hash: 'aaa' }, 1000);
+	appendOp(log, 'move', 'one', { path: 'new.md', from: 'old.md' }, 2000);
+	const newest = appendOp(log, 'put', 'one', { path: 'new.md', hash: 'bbb' }, 3000);
+	const tombstone = appendOp(log, 'delete', 'two', { path: 'gone.md' }, 1500);
+	appendOp(log, 'put', 'two', { path: 'gone.md', hash: 'ccc' }, 500);
+
+	const compacted = compactOpsLog(log);
+
+	assert.deepEqual(compacted.o, [newest, tombstone]);
+	assert.equal(compacted.q, log.q);
+	assert.equal(compacted.s, 'vault-a');
+	assert.equal(log.o.length, 5);
+	assert.equal(first.q, 1);
 });

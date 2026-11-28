@@ -74,3 +74,14 @@ export function superseded(op: Op, all: Op[]): boolean {
 		&& candidate.k !== 'delete'
 		&& newerOp(candidate, op));
 }
+
+// Keep only the newest operation for each file ID. Delete tombstones stay when
+// they are the newest operation, so devices that have not synced can still see them.
+export function compactOpsLog(log: OpsLog): OpsLog {
+	const latest = new Map<string, Op>();
+	for (const op of log.o) {
+		const current = latest.get(op.id);
+		if (!current || newerOp(op, current)) latest.set(op.id, op);
+	}
+	return { s: log.s, q: log.q, o: [...latest.values()].sort((a, b) => a.q - b.q) };
+}

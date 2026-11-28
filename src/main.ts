@@ -38,6 +38,7 @@ import {
 } from './crdt';
 import {
 	appendOp,
+	compactOpsLog,
 	createOpsLog,
 	deserializeOps,
 	latestOps,
@@ -62,6 +63,7 @@ export interface BetterSyncSettings extends B2Credentials {
 	syncConfig: boolean;
 	headToken: string;
 	syncedAt: number;
+	lastCompactedAt: number;
 }
 
 const DEFAULT_SETTINGS: BetterSyncSettings = {
@@ -80,6 +82,7 @@ const DEFAULT_SETTINGS: BetterSyncSettings = {
 	syncConfig: true,
 	headToken: '',
 	syncedAt: 0,
+	lastCompactedAt: Date.now(),
 };
 
 const CRDT_DIR = '.bettersync-crdt/';
@@ -87,6 +90,7 @@ const OPS_DIR = '.bettersync-ops/';
 const BLOBS_DIR = '.bettersync-blobs/';
 const HEAD_DIR = '.bettersync-head/';
 const CONFIG_DIR = '.obsidian/';
+const COMPACT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const CONFIG_EXCLUDES = [
 	'.obsidian/workspace.json',
 	'.obsidian/workspace-mobile.json',
@@ -353,6 +357,11 @@ export default class BetterSyncPlugin extends Plugin {
 			name: 'Test B2 connection',
 			callback: () => this.checkB2Connection(),
 		});
+		this.addCommand({
+			id: 'compact-now',
+			name: 'Compact logs now',
+			callback: () => this.compactNow(),
+		});
 
 		this.registerView(VIEW_TYPE_BETTERSYNC, (leaf) => {
 			this.view = new BetterSyncView(leaf, this);
@@ -512,7 +521,7 @@ export default class BetterSyncPlugin extends Plugin {
 		token: string,
 		files: Map<string, B2RemoteFile>,
 		sources: HeadSource[],
-	): Promise<string> {
+	): Promise<{ token: string; sources: HeadSource[] }> {
 		const manifest: Record<string, HeadFile> = {};
 		const ownName = deviceHeadName(remotePrefix, site);
 		for (const [name, file] of files) {
@@ -531,7 +540,78 @@ export default class BetterSyncPlugin extends Plugin {
 			...sources.filter((source) => source.name !== ownName && source.name !== headName(remotePrefix)),
 			{ name: ownName, token, files },
 		];
-		return combinedHeadToken(nextSources);
+		return { token: combinedHeadToken(nextSources), sources: nextSources };
+	}
+
+	private resetForScope(scope: string): void {
+		if (this.settings.knownRemoteScope === scope) return;
+		this.settings.knownRemotePaths = [];
+		this.settings.fileIds = {};
+		this.settings.syncedHashes = {};
+		this.settings.crdtDocs = {};
+		this.settings.crdtDocHashes = {};
+		this.settings.headToken = '';
+		this.settings.syncedAt = 0;
+		this.settings.knownRemoteScope = scope;
+	}
+
+	private async compactNow(): Promise<void> {
+		if (this.syncing) return;
+		this.setSyncing(true);
+		try {
+			const auth = await authorizeAccount(this.settings, b2Request);
+			const bucket = await findBucket(auth, this.settings.bucket, b2Request);
+			if (!bucket) {
+				throw new Error(`Bucket "${this.settings.bucket}" was not found or is not accessible.`);
+			}
+			const prefix = this.settings.prefix.replace(/^\/+|\/+$/g, '');
+			const remotePrefix = prefix ? `${prefix}/` : '';
+			this.resetForScope(`${this.settings.bucket}/${prefix}`);
+			const head = await this.readRemoteHead(auth, bucket, remotePrefix);
+			await this.compactAgainstBucket(auth, bucket, remotePrefix, head);
+			this.log('Compaction complete');
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			this.log(`Compaction failed: ${detail}`);
+		} finally {
+			this.setSyncing(false);
+		}
+	}
+
+	private async compactIfDue(
+		auth: B2Auth,
+		bucket: B2Bucket,
+		remotePrefix: string,
+		head: RemoteHead,
+	): Promise<RemoteHead> {
+		if (Date.now() - this.settings.lastCompactedAt < COMPACT_INTERVAL_MS) return head;
+		return this.compactAgainstBucket(auth, bucket, remotePrefix, head);
+	}
+
+	private async compactAgainstBucket(
+		auth: B2Auth,
+		bucket: B2Bucket,
+		remotePrefix: string,
+		head: RemoteHead,
+	): Promise<RemoteHead> {
+		this.log('Compacting logs');
+		const remoteFiles = await listRemoteFiles(auth, bucket.bucketId, remotePrefix, b2Request);
+		this.log(`Reconciled file list: ${remoteFiles.size} files`);
+		const upload = await getUploadUrl(auth, bucket.bucketId, b2Request);
+		const logs = await this.readOpsLogs(auth, bucket, remoteFiles, remotePrefix);
+		const ownLog = this.ownOpsLog(logs);
+		const compacted = compactOpsLog(ownLog);
+		if (compacted.o.length !== ownLog.o.length) {
+			await this.writeOpsLog(upload, remotePrefix, compacted, remoteFiles);
+			this.log(`Compacted operation log: ${ownLog.o.length - compacted.o.length} operations removed`);
+		}
+		const next = await this.writeRemoteHead(
+			upload, remotePrefix, this.settings.opsSite, randomUUID(), remoteFiles, head.sources,
+		);
+		this.settings.headToken = next.token;
+		this.settings.lastCompactedAt = Date.now();
+		await this.saveSettings();
+		return { ...head, token: next.token, changed: false, files: remoteFiles, sources: next.sources, legacyOnly: false };
 	}
 
 	private async isNewSinceLastSync(file: SyncFile): Promise<boolean> {
@@ -589,18 +669,9 @@ export default class BetterSyncPlugin extends Plugin {
 
 		const prefix = this.settings.prefix.replace(/^\/+|\/+$/g, '');
 		const remotePrefix = prefix ? `${prefix}/` : '';
-		const scope = `${this.settings.bucket}/${prefix}`;
-		if (this.settings.knownRemoteScope !== scope) {
-			this.settings.knownRemotePaths = [];
-			this.settings.fileIds = {};
-			this.settings.syncedHashes = {};
-			this.settings.crdtDocs = {};
-			this.settings.crdtDocHashes = {};
-			this.settings.headToken = '';
-			this.settings.syncedAt = 0;
-			this.settings.knownRemoteScope = scope;
-		}
-		const head = await this.readRemoteHead(auth, bucket, remotePrefix);
+		this.resetForScope(`${this.settings.bucket}/${prefix}`);
+		let head = await this.readRemoteHead(auth, bucket, remotePrefix);
+		head = await this.compactIfDue(auth, bucket, remotePrefix, head);
 		const localChanges = !head.changed && await this.hasLocalChanges();
 		if (!head.changed && !localChanges) {
 			this.log('Remote head unchanged; sync skipped');
@@ -856,10 +927,10 @@ export default class BetterSyncPlugin extends Plugin {
 			|| uploaded > 0 || deleted > 0 || manifestChanged)) {
 			const token = randomUUID();
 			try {
-				const nextToken = await this.writeRemoteHead(
+				const next = await this.writeRemoteHead(
 					upload, remotePrefix, this.settings.opsSite, token, remoteFiles, head.sources,
 				);
-				this.settings.headToken = nextToken;
+				this.settings.headToken = next.token;
 			} catch (error) {
 				failed++;
 				const detail = error instanceof Error ? error.message : String(error);
@@ -903,18 +974,9 @@ export default class BetterSyncPlugin extends Plugin {
 
 		const prefix = this.settings.prefix.replace(/^\/+|\/+$/g, '');
 		const remotePrefix = prefix ? `${prefix}/` : '';
-		const scope = `${this.settings.bucket}/${prefix}`;
-		if (this.settings.knownRemoteScope !== scope) {
-			this.settings.knownRemotePaths = [];
-			this.settings.fileIds = {};
-			this.settings.syncedHashes = {};
-			this.settings.crdtDocs = {};
-			this.settings.crdtDocHashes = {};
-			this.settings.headToken = '';
-			this.settings.syncedAt = 0;
-			this.settings.knownRemoteScope = scope;
-		}
-		const head = await this.readRemoteHead(auth, bucket, remotePrefix);
+		this.resetForScope(`${this.settings.bucket}/${prefix}`);
+		let head = await this.readRemoteHead(auth, bucket, remotePrefix);
+		head = await this.compactIfDue(auth, bucket, remotePrefix, head);
 		const localChanges = !head.changed && await this.hasLocalChanges();
 		if (!head.changed && !localChanges) {
 			this.log('Remote head unchanged; sync skipped');
@@ -1099,10 +1161,10 @@ export default class BetterSyncPlugin extends Plugin {
 				const token = randomUUID();
 				try {
 					const upload = await getUploadUrl(auth, bucket.bucketId, b2Request);
-					const nextToken = await this.writeRemoteHead(
+					const next = await this.writeRemoteHead(
 						upload, remotePrefix, this.settings.opsSite, token, remoteFiles, head.sources,
 					);
-					this.settings.headToken = nextToken;
+					this.settings.headToken = next.token;
 				} catch (error) {
 					failed++;
 					const detail = error instanceof Error ? error.message : String(error);

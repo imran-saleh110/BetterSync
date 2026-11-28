@@ -215,11 +215,12 @@ const configurePlugin = (plugin, prefix = 'bettersync') => {
 test('plugin registers ribbon, command, view and settings on load', async () => {
 	const plugin = await makePlugin();
 	assert.equal(plugin.ribbonIcons.length, 1);
-	assert.equal(plugin.commands.length, 4);
+	assert.equal(plugin.commands.length, 5);
 	assert.equal(plugin.commands[0].id, 'sync-now');
 	assert.equal(plugin.commands[1].id, 'download-now');
 	assert.equal(plugin.commands[2].id, 'show-sync-panel');
 	assert.equal(plugin.commands[3].id, 'test-b2-connection');
+	assert.equal(plugin.commands[4].id, 'compact-now');
 	assert.equal(plugin.views[0].type, VIEW_TYPE_BETTERSYNC);
 	assert.equal(plugin.settingTabs.length, 1);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('aria-label'), 'BetterSync: idle');
@@ -1542,6 +1543,133 @@ test('downloadNow skips remote work when the head is unchanged and nothing chang
 	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
 	assert.equal(listCount('bettersync/'), 0);
 	assert.equal(readText(file.data), 'remote');
+
+	setRequestHandler(null);
+});
+
+test('periodic compaction rebuilds the head from a full listing and compacts the log', async () => {
+	notices.length = 0;
+	const headToken = 'stale-head';
+	const hash = hashBytes(text('hello'));
+	const opsName = `bettersync/.bettersync-ops/${TEST_SITE}.json`;
+	const ops = {
+		s: TEST_SITE,
+		q: 3,
+		o: [
+			{ t: 1000, s: TEST_SITE, q: 1, k: 'put', id: 'stable-id', p: 'note.txt', h: hash },
+			{ t: 2000, s: TEST_SITE, q: 2, k: 'move', id: 'stable-id', p: 'note.txt', f: 'old.txt' },
+			{ t: 3000, s: TEST_SITE, q: 3, k: 'put', id: 'stable-id', p: 'note.txt', h: hash },
+		],
+	};
+	const b2 = makeMemoryB2([
+		[deviceHeadName(), JSON.stringify({ v: headToken })],
+		['bettersync/note.txt', 'hello', 'stable-id'],
+		[opsName, JSON.stringify(ops)],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('compact-due');
+	configurePlugin(plugin);
+	plugin.settings.opsSite = TEST_SITE;
+	plugin.settings.headToken = headToken;
+	plugin.settings.lastCompactedAt = 0;
+	plugin.settings.syncedAt = Date.now();
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hash };
+	const file = new TFile('note.txt', text('hello'));
+	file.stat.mtime = 0;
+	plugin.app.vault.files.push(file);
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, []);
+	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
+	assert.ok(plugin.logs.includes('Compacting logs'));
+	assert.ok(plugin.logs.includes('Compacted operation log: 2 operations removed'));
+	const compacted = JSON.parse(readText(b2.files.get(opsName).data));
+	assert.equal(compacted.q, 3);
+	assert.deepEqual(compacted.o.map((op) => op.q), [3]);
+	const head = JSON.parse(readText(b2.files.get(deviceHeadName()).data));
+	assert.notEqual(head.v, headToken);
+	assert.equal(head.files['bettersync/note.txt'].i, 'stable-id');
+	assert.ok(head.files[opsName]);
+	assert.ok(plugin.settings.lastCompactedAt > 0);
+
+	setRequestHandler(null);
+});
+
+test('compaction waits until its interval has passed', async () => {
+	notices.length = 0;
+	const headToken = 'head-one';
+	const opsName = `bettersync/.bettersync-ops/${TEST_SITE}.json`;
+	const ops = {
+		s: TEST_SITE,
+		q: 2,
+		o: [
+			{ t: 1000, s: TEST_SITE, q: 1, k: 'put', id: 'stable-id', p: 'note.txt', h: hashOf('hello') },
+			{ t: 2000, s: TEST_SITE, q: 2, k: 'put', id: 'stable-id', p: 'note.txt', h: hashOf('hello') },
+		],
+	};
+	const b2 = makeMemoryB2([
+		[deviceHeadName(), headWithManifest(headToken, 'note.txt', 'hello')],
+		['bettersync/note.txt', 'hello', 'stable-id'],
+		[opsName, JSON.stringify(ops)],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('compact-not-due');
+	configurePlugin(plugin);
+	plugin.settings.opsSite = TEST_SITE;
+	plugin.settings.headToken = headToken;
+	plugin.settings.lastCompactedAt = Date.now();
+	plugin.settings.syncedAt = Date.now();
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hashBytes(text('hello')) };
+	const file = new TFile('note.txt', text('hello'));
+	file.stat.mtime = 0;
+	plugin.app.vault.files.push(file);
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, []);
+	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
+	assert.ok(!plugin.logs.includes('Compacting logs'));
+	assert.deepEqual(JSON.parse(readText(b2.files.get(opsName).data)).o.map((op) => op.q), [1, 2]);
+	assert.equal(JSON.parse(readText(b2.files.get(deviceHeadName()).data)).v, headToken);
+
+	setRequestHandler(null);
+});
+
+test('the compact command rewrites the operation log and head on demand', async () => {
+	notices.length = 0;
+	const headToken = 'head-one';
+	const opsName = `bettersync/.bettersync-ops/${TEST_SITE}.json`;
+	const ops = {
+		s: TEST_SITE,
+		q: 2,
+		o: [
+			{ t: 1000, s: TEST_SITE, q: 1, k: 'put', id: 'stable-id', p: 'note.txt', h: hashOf('hello') },
+			{ t: 2000, s: TEST_SITE, q: 2, k: 'put', id: 'stable-id', p: 'note.txt', h: hashOf('hello') },
+		],
+	};
+	const b2 = makeMemoryB2([
+		[deviceHeadName(), headWithManifest(headToken, 'note.txt', 'hello')],
+		['bettersync/note.txt', 'hello', 'stable-id'],
+		[opsName, JSON.stringify(ops)],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('compact-command');
+	configurePlugin(plugin);
+	plugin.settings.opsSite = TEST_SITE;
+	plugin.settings.headToken = headToken;
+
+	await plugin.commands[4].callback();
+
+	assert.deepEqual(notices, []);
+	assert.ok(plugin.logs.includes('Compaction complete'));
+	assert.deepEqual(JSON.parse(readText(b2.files.get(opsName).data)).o.map((op) => op.q), [2]);
+	assert.notEqual(JSON.parse(readText(b2.files.get(deviceHeadName()).data)).v, headToken);
+	assert.equal(plugin.syncing, false);
 
 	setRequestHandler(null);
 });
