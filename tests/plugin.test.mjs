@@ -19,8 +19,14 @@ const requests = [];
 let requestHandler = null;
 const hashOf = (text) => createHash('sha1').update(text).digest('hex');
 
+const isHeadRequest = (options) => options.url.includes('.bettersync-head/head.json')
+	|| decodeURIComponent(options.headers['X-Bz-File-Name'] ?? '').includes('.bettersync-head/');
+
 const setRequestHandler = (handler) => {
-	requestHandler = handler;
+	requestHandler = handler?.handlesHead ? handler : async (options) => {
+		if (isHeadRequest(options)) return { status: 200, json: {} };
+		return handler(options);
+	};
 	requests.length = 0;
 };
 
@@ -35,14 +41,15 @@ https.request = (url, optionsOrCallback, maybeCallback) => {
 		if (!requestHandler) throw new Error('No request handler configured');
 		const buffer = Buffer.concat(bodyChunks);
 		const body = buffer.toString();
-		requests.push({
+		const entry = {
 			url: target,
 			method: options.method ?? 'GET',
 			headers: options.headers ?? {},
 			body,
 			buffer,
-		});
-		const result = await requestHandler(requests.at(-1));
+		};
+		if (!isHeadRequest(entry)) requests.push(entry);
+		const result = await requestHandler(entry);
 		const response = new EventEmitter();
 		response.statusCode = result.status;
 		callback(response);
@@ -169,6 +176,7 @@ const makeMemoryB2 = (initial = []) => {
 		}
 		throw new Error(`Unexpected request: ${options.url}`);
 	};
+	handler.handlesHead = true;
 	return { files, handler };
 };
 
@@ -178,6 +186,7 @@ const configurePlugin = (plugin, prefix = 'bettersync') => {
 	plugin.settings.applicationKey = 'application-key';
 	plugin.settings.prefix = prefix;
 	plugin.settings.knownRemoteScope = 'test-bucket/bettersync';
+	plugin.settings.syncedAt = 0;
 };
 
 test('plugin registers ribbon, command, view and settings on load', async () => {
@@ -1014,7 +1023,7 @@ test('syncNow bootstraps a CRDT sidecar for a text note and repeats as a no-op',
 	await plugin.commands[0].callback();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
-	assert.equal(b2.files.size, 3);
+	assert.equal(b2.files.size, 4);
 	assert.ok(b2.files.has('bettersync/.bettersync-crdt/stable-id.json'));
 	assert.ok([...b2.files.keys()].some((name) => name.startsWith('bettersync/.bettersync-ops/')));
 	assert.equal(readText(b2.files.get('bettersync/note.md').data), 'base');
@@ -1024,7 +1033,7 @@ test('syncNow bootstraps a CRDT sidecar for a text note and repeats as a no-op',
 	notices.length = 0;
 	await plugin.commands[0].callback();
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 1 unchanged, 0 failed']);
-	assert.equal(b2.files.size, 3);
+	assert.equal(b2.files.size, 4);
 
 	setRequestHandler(null);
 });
@@ -1084,7 +1093,7 @@ test('syncNow falls back to a conflict copy for text notes with no CRDT sidecar'
 	assert.equal(readText(conflict.data), 'remote');
 	assert.equal(readText(plugin.app.vault.files.find((file) => file.path === 'note.md').data), 'local');
 	assert.ok(plugin.logs.some((entry) => entry.startsWith('Conflict copy:')));
-	assert.equal(b2.files.size, 2);
+	assert.equal(b2.files.size, 3);
 
 	setRequestHandler(null);
 });
@@ -1313,8 +1322,10 @@ test('config files are ignored when settings sync is disabled', async () => {
 
 	notices.length = 0;
 	await plugin.commands[1].callback();
-	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.deepEqual(notices, []);
+	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
 	assert.equal(readText(plugin.app.vault.adapter.files.get('.obsidian/app.json')), '{"local":true}');
+	assert.equal(b2.files.has('bettersync/.obsidian/app.json'), true);
 	assert.deepEqual(plugin.settings.knownRemotePaths, ['.obsidian/app.json']);
 
 	setRequestHandler(null);
@@ -1342,6 +1353,154 @@ test('syncNow keeps an unsynced config edit in a conflict copy', async () => {
 		.find((path) => path.startsWith('.obsidian/app (conflict from B2 '));
 	assert.ok(copy);
 	assert.equal(readText(plugin.app.vault.adapter.files.get(copy)), remote);
+
+	setRequestHandler(null);
+});
+
+test('syncNow skips remote work when the head is unchanged and nothing changed locally', async () => {
+	notices.length = 0;
+	const headToken = 'head-one';
+	const b2 = makeMemoryB2([
+		['bettersync/.bettersync-head/head.json', JSON.stringify({ v: headToken })],
+		['bettersync/note.txt', 'hello', 'stable-id'],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('head-skip-upload');
+	configurePlugin(plugin);
+	plugin.settings.headToken = headToken;
+	plugin.settings.syncedAt = Date.now();
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hashBytes(text('hello')) };
+	const file = new TFile('note.txt', text('hello'));
+	file.stat.mtime = 0;
+	plugin.app.vault.files.push(file);
+	const before = [...b2.files.keys()];
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, []);
+	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
+	assert.equal(requests.filter((request) => request.url.includes('b2_list_file_names')).length, 0);
+	assert.deepEqual([...b2.files.keys()], before);
+	assert.equal(plugin.syncing, false);
+
+	setRequestHandler(null);
+});
+
+test('downloadNow skips remote work when the head is unchanged and nothing changed locally', async () => {
+	notices.length = 0;
+	const headToken = 'head-one';
+	const b2 = makeMemoryB2([
+		['bettersync/.bettersync-head/head.json', JSON.stringify({ v: headToken })],
+		['bettersync/note.txt', 'remote', 'stable-id'],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('head-skip-download');
+	configurePlugin(plugin);
+	plugin.settings.headToken = headToken;
+	plugin.settings.syncedAt = Date.now();
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hashBytes(text('remote')) };
+	const file = new TFile('note.txt', text('remote'));
+	file.stat.mtime = 0;
+	plugin.app.vault.files.push(file);
+
+	await plugin.commands[1].callback();
+
+	assert.deepEqual(notices, []);
+	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
+	assert.equal(requests.filter((request) => request.url.includes('b2_list_file_names')).length, 0);
+	assert.equal(readText(file.data), 'remote');
+
+	setRequestHandler(null);
+});
+
+test('a local edit runs sync despite an unchanged head and bumps the head for other vaults', async () => {
+	notices.length = 0;
+	const headToken = 'head-one';
+	const b2 = makeMemoryB2([
+		['bettersync/.bettersync-head/head.json', JSON.stringify({ v: headToken })],
+		['bettersync/note.txt', 'base', 'stable-id'],
+	]);
+	setRequestHandler(b2.handler);
+	const first = await makePlugin('head-edit-first');
+	const second = await makePlugin('head-edit-second');
+	for (const plugin of [first, second]) {
+		configurePlugin(plugin);
+		plugin.settings.headToken = headToken;
+		plugin.settings.syncedAt = Date.now() - 10_000;
+		plugin.settings.knownRemotePaths = ['note.txt'];
+		plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+		plugin.settings.syncedHashes = { 'stable-id': hashBytes(text('base')) };
+		const file = new TFile('note.txt', text('base'));
+		file.stat.mtime = 0;
+		plugin.app.vault.files.push(file);
+	}
+
+	first.app.vault.files[0].data = text('from first');
+	first.app.vault.files[0].stat.mtime = Date.now() + 10_000;
+	await first.commands[0].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.notEqual(first.settings.headToken, headToken);
+	assert.equal(readText(b2.files.get('bettersync/.bettersync-head/head.json').data),
+		JSON.stringify({ v: first.settings.headToken }));
+
+	notices.length = 0;
+	await second.commands[1].callback();
+	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(readText(second.app.vault.files[0].data), 'from first');
+	assert.equal(second.settings.headToken, first.settings.headToken);
+
+	notices.length = 0;
+	await second.commands[1].callback();
+	assert.deepEqual(notices, []);
+	assert.ok(second.logs.includes('Remote head unchanged; sync skipped'));
+
+	setRequestHandler(null);
+});
+
+test('a failed download keeps the old head and retries on the next run', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([
+		['bettersync/.bettersync-head/head.json', JSON.stringify({ v: 'head-two' })],
+		['bettersync/note.txt', 'remote', 'stable-id'],
+	]);
+	const failing = async (options) => {
+		if (options.url.startsWith('https://download.example/file/test-bucket/')
+			&& options.url.includes('note.txt')) {
+			return { status: 500, json: {} };
+		}
+		return b2.handler(options);
+	};
+	failing.handlesHead = true;
+	setRequestHandler(failing);
+	const plugin = await makePlugin('head-retry');
+	configurePlugin(plugin);
+	plugin.settings.headToken = 'head-one';
+	plugin.settings.syncedAt = Date.now();
+
+	await plugin.commands[1].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 0 unchanged, 1 failed']);
+	assert.equal(plugin.settings.headToken, 'head-one');
+	assert.equal(plugin.settings.syncedAt, 0);
+
+	setRequestHandler(b2.handler);
+	notices.length = 0;
+	await plugin.commands[1].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(plugin.settings.headToken, 'head-two');
+	assert.equal(readText(plugin.app.vault.files[0].data), 'remote');
+
+	plugin.app.vault.files[0].stat.mtime = 0;
+	notices.length = 0;
+	await plugin.commands[1].callback();
+	assert.deepEqual(notices, []);
+	assert.ok(plugin.logs.includes('Remote head unchanged; sync skipped'));
 
 	setRequestHandler(null);
 });

@@ -157,6 +157,7 @@ export class TFile {
 	constructor(path, data) {
 		this.path = path;
 		this.data = data;
+		this.stat = { mtime: Number.MAX_SAFE_INTEGER, ctime: 0, size: data?.byteLength ?? 0 };
 	}
 }
 
@@ -208,10 +209,21 @@ export function makeApp() {
 		},
 	};
 	const adapterFiles = new Map();
+	const adapterMtimes = new Map();
 	const normalized = (path) => path.replace(/^\/+|\/+$/g, '');
 	const parentOf = (path) => normalized(path).split('/').slice(0, -1).join('/');
 	const adapter = {
 		files: adapterFiles,
+		mtimes: adapterMtimes,
+		async stat(path) {
+			const name = normalized(path);
+			if (!adapterFiles.has(name)) throw new Error(`File not found: ${name}`);
+			return {
+				mtime: adapterMtimes.get(name) ?? Number.MAX_SAFE_INTEGER,
+				ctime: 0,
+				size: adapterFiles.get(name).byteLength,
+			};
+		},
 		async list(path) {
 			const prefix = normalized(path);
 			const base = prefix ? `${prefix}/` : '';

@@ -60,6 +60,8 @@ export interface BetterSyncSettings extends B2Credentials {
 	crdtDocHashes: Record<string, string>;
 	opsSite: string;
 	syncConfig: boolean;
+	headToken: string;
+	syncedAt: number;
 }
 
 const DEFAULT_SETTINGS: BetterSyncSettings = {
@@ -76,11 +78,14 @@ const DEFAULT_SETTINGS: BetterSyncSettings = {
 	crdtDocHashes: {},
 	opsSite: '',
 	syncConfig: true,
+	headToken: '',
+	syncedAt: 0,
 };
 
 const CRDT_DIR = '.bettersync-crdt/';
 const OPS_DIR = '.bettersync-ops/';
 const BLOBS_DIR = '.bettersync-blobs/';
+const HEAD_DIR = '.bettersync-head/';
 const CONFIG_DIR = '.obsidian/';
 const CONFIG_EXCLUDES = [
 	'.obsidian/workspace.json',
@@ -124,6 +129,8 @@ const opsLogName = (remotePrefix: string, site: string): string =>
 
 const blobName = (remotePrefix: string, hash: string): string =>
 	`${remotePrefix}${BLOBS_DIR}${hash}`;
+
+const headName = (remotePrefix: string): string => `${remotePrefix}${HEAD_DIR}head.json`;
 
 const contentHash = (file?: B2RemoteFile): string | undefined =>
 	file?.blobHash ?? file?.contentSha1;
@@ -371,11 +378,62 @@ export default class BetterSyncPlugin extends Plugin {
 		}
 	}
 
+	private async readRemoteHead(
+		auth: B2Auth,
+		bucket: B2Bucket,
+		remotePrefix: string,
+	): Promise<{ token: string; changed: boolean }> {
+		let token: string | undefined;
+		try {
+			const data = await downloadFile(auth, bucket.bucketName, headName(remotePrefix), b2Request);
+			try {
+				const parsed = JSON.parse(new TextDecoder().decode(data));
+				if (typeof parsed?.v === 'string') token = parsed.v;
+			} catch {
+				// An unreadable head counts as a change.
+			}
+		} catch {
+			// A missing head counts as a change.
+		}
+		const effective = token ?? 'missing';
+		return { token: effective, changed: effective !== this.settings.headToken };
+	}
+
+	private async writeRemoteHead(
+		upload: B2UploadAuth,
+		remotePrefix: string,
+		token: string,
+	): Promise<void> {
+		const data = new TextEncoder().encode(JSON.stringify({ v: token })).buffer as ArrayBuffer;
+		const hash = await sha1Hex(data);
+		await uploadFile(upload, headName(remotePrefix), data, hash, b2Request);
+	}
+
+	private async hasLocalChanges(): Promise<boolean> {
+		if (!this.settings.syncedAt) return true;
+		const files = await this.collectLocalFiles();
+		const known = new Set(this.settings.knownRemotePaths
+			.filter((path) => isSyncablePath(path, this.settings.syncConfig)));
+		if (files.size !== known.size) return true;
+		for (const path of known) {
+			if (!files.has(path)) return true;
+		}
+		for (const [path, file] of files) {
+			if (!known.has(path)) return true;
+			const stat = file.config
+				? await this.app.vault.adapter.stat(path)
+				: (file as TFile).stat;
+			if (!stat || stat.mtime > this.settings.syncedAt) return true;
+		}
+		return false;
+	}
+
 	async syncNow(): Promise<void> {
 		if (this.syncing) return;
 		this.setSyncing(true);
 		try {
 			const result = await this.uploadVaultToB2();
+			if (result.headSkipped) return;
 			const message = `Upload complete: ${result.uploaded} uploaded, ${result.deleted} deleted, ${result.skipped} unchanged, ${result.failed} failed`;
 			this.log(message);
 			new Notice(`BetterSync: ${message}`);
@@ -389,7 +447,7 @@ export default class BetterSyncPlugin extends Plugin {
 		}
 	}
 
-	private async uploadVaultToB2(): Promise<{ uploaded: number; deleted: number; skipped: number; failed: number }> {
+	private async uploadVaultToB2(): Promise<{ uploaded: number; deleted: number; skipped: number; failed: number; headSkipped?: boolean }> {
 		const auth = await authorizeAccount(this.settings, b2Request);
 		const bucket = await findBucket(auth, this.settings.bucket, b2Request);
 		if (!bucket) {
@@ -405,8 +463,18 @@ export default class BetterSyncPlugin extends Plugin {
 			this.settings.syncedHashes = {};
 			this.settings.crdtDocs = {};
 			this.settings.crdtDocHashes = {};
+			this.settings.headToken = '';
+			this.settings.syncedAt = 0;
 			this.settings.knownRemoteScope = scope;
 		}
+		const head = await this.readRemoteHead(auth, bucket, remotePrefix);
+		const localChanges = !head.changed && await this.hasLocalChanges();
+		if (!head.changed && !localChanges) {
+			this.log('Remote head unchanged; sync skipped');
+			return { uploaded: 0, deleted: 0, skipped: 0, failed: 0, headSkipped: true };
+		}
+		if (localChanges) this.log('Local changes detected; syncing');
+
 		const previouslyKnown = new Set(this.settings.knownRemotePaths);
 
 		this.log('Reading remote file list');
@@ -637,6 +705,21 @@ export default class BetterSyncPlugin extends Plugin {
 				this.log(`Failed to write operation log (${detail})`);
 			}
 		}
+		if (failed === 0 && (head.token === 'missing' || uploaded > 0 || deleted > 0)) {
+			const token = randomUUID();
+			try {
+				await this.writeRemoteHead(upload, remotePrefix, token);
+				this.settings.headToken = token;
+			} catch (error) {
+				failed++;
+				const detail = error instanceof Error ? error.message : String(error);
+				this.log(`Failed to write remote head (${detail})`);
+			}
+		} else if (failed === 0) {
+			this.settings.headToken = head.token;
+		}
+		// Failures keep the old head and force a full retry on the next run.
+		this.settings.syncedAt = failed > 0 ? 0 : Date.now();
 		await this.saveSettings();
 
 		return { uploaded, deleted, skipped, failed };
@@ -647,6 +730,7 @@ export default class BetterSyncPlugin extends Plugin {
 		this.setSyncing(true);
 		try {
 			const result = await this.downloadFromB2();
+			if (result.headSkipped) return;
 			const message = `Download complete: ${result.downloaded} downloaded, ${result.deleted} deleted, ${result.skipped} unchanged, ${result.failed} failed`;
 			this.log(message);
 			new Notice(`BetterSync: ${message}`);
@@ -660,7 +744,7 @@ export default class BetterSyncPlugin extends Plugin {
 		}
 	}
 
-	private async downloadFromB2(): Promise<{ downloaded: number; deleted: number; skipped: number; failed: number }> {
+	private async downloadFromB2(): Promise<{ downloaded: number; deleted: number; skipped: number; failed: number; headSkipped?: boolean }> {
 		const auth = await authorizeAccount(this.settings, b2Request);
 		const bucket = await findBucket(auth, this.settings.bucket, b2Request);
 		if (!bucket) {
@@ -676,8 +760,18 @@ export default class BetterSyncPlugin extends Plugin {
 			this.settings.syncedHashes = {};
 			this.settings.crdtDocs = {};
 			this.settings.crdtDocHashes = {};
+			this.settings.headToken = '';
+			this.settings.syncedAt = 0;
 			this.settings.knownRemoteScope = scope;
 		}
+		const head = await this.readRemoteHead(auth, bucket, remotePrefix);
+		const localChanges = !head.changed && await this.hasLocalChanges();
+		if (!head.changed && !localChanges) {
+			this.log('Remote head unchanged; sync skipped');
+			return { downloaded: 0, deleted: 0, skipped: 0, failed: 0, headSkipped: true };
+		}
+		if (localChanges) this.log('Local changes detected; syncing');
+
 		const previouslyKnown = new Set(this.settings.knownRemotePaths);
 
 		this.log('Reading remote file list');
@@ -709,7 +803,8 @@ export default class BetterSyncPlugin extends Plugin {
 			const localPath = remoteName.slice(remotePrefix.length);
 			if (!localPath || !isSyncablePath(localPath, this.settings.syncConfig)
 				|| localPath.startsWith(CRDT_DIR) || localPath.startsWith(OPS_DIR)
-				|| localPath.startsWith(BLOBS_DIR) || localPath.split('/').includes('..')) continue;
+				|| localPath.startsWith(BLOBS_DIR) || localPath.startsWith(HEAD_DIR)
+				|| localPath.split('/').includes('..')) continue;
 			const remoteHash = contentHash(remoteFile);
 
 			const existing = localFiles.get(localPath);
@@ -846,6 +941,13 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings.syncedHashes = syncedHashes;
 		this.settings.crdtDocs = crdtDocs;
 		this.settings.crdtDocHashes = crdtDocHashes;
+		if (failed === 0) {
+			this.settings.headToken = head.token;
+			this.settings.syncedAt = Date.now();
+		} else {
+			// Failures keep the old head and force a full retry on the next run.
+			this.settings.syncedAt = 0;
+		}
 		await this.saveSettings();
 
 		return { downloaded, deleted, skipped, failed };
