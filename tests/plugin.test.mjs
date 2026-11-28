@@ -933,7 +933,7 @@ test('settings persist across plugin instances', async () => {
 	assert.deepEqual(restored.settings.syncedHashes, { 'stable-id': 'abc123' });
 });
 
-test('settings tab exposes the four B2 fields', async () => {
+test('settings tab exposes the B2 fields and config sync toggle', async () => {
 	const plugin = await makePlugin();
 	const tab = plugin.settingTabs[0];
 	tab.display();
@@ -943,8 +943,10 @@ test('settings tab exposes the four B2 fields', async () => {
 		'Key ID',
 		'Application key',
 		'Remote prefix',
+		'Sync Obsidian settings',
 	]);
 	assert.equal(tab.containerEl.settings[2].texts[0].inputEl.type, 'password');
+	assert.equal(tab.containerEl.settings[4].toggle.value, true);
 });
 
 test('B2 connection command authorizes, finds the bucket and returns to idle', async () => {
@@ -1239,6 +1241,107 @@ test('downloadNow ignores a delete operation while the file still exists on B2',
 	assert.equal(plugin.app.vault.files.some((file) => file.path === 'note.txt'), true);
 	assert.equal(plugin.app.vault.files.some((file) => file.path.includes('conflict')), false);
 	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 1 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('syncNow uploads .obsidian settings and plugin data but excludes local credentials', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2();
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('config-upload');
+	configurePlugin(plugin);
+	plugin.app.vault.adapter.files.set('.obsidian/app.json', text('{"a":1}'));
+	plugin.app.vault.adapter.files.set('.obsidian/plugins/other/data.json', text('{"token":"x"}'));
+	plugin.app.vault.adapter.files.set('.obsidian/plugins/bettersync/data.json', text('{"secret":"local"}'));
+	plugin.app.vault.adapter.files.set('.obsidian/workspace.json', text('{"layout":{}}'));
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 2 uploaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(readText(b2.files.get('bettersync/.obsidian/app.json').data), '{"a":1}');
+	assert.equal(readText(b2.files.get('bettersync/.obsidian/plugins/other/data.json').data), '{"token":"x"}');
+	assert.equal(b2.files.has('bettersync/.obsidian/plugins/bettersync/data.json'), false);
+	assert.equal(b2.files.has('bettersync/.obsidian/workspace.json'), false);
+	assert.equal(plugin.settings.knownRemotePaths.includes('.obsidian/app.json'), true);
+
+	notices.length = 0;
+	await plugin.commands[0].callback();
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 2 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('downloadNow restores config files through the adapter and deletes them when B2 removes them', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([['bettersync/.obsidian/app.json', text('{"b":2}'), 'config-id']]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('config-download');
+	configurePlugin(plugin);
+
+	await plugin.commands[1].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(readText(plugin.app.vault.adapter.files.get('.obsidian/app.json')), '{"b":2}');
+	assert.equal(plugin.app.vault.files.length, 0);
+
+	b2.files.delete('bettersync/.obsidian/app.json');
+	notices.length = 0;
+	await plugin.commands[1].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 1 deleted, 0 unchanged, 0 failed']);
+	assert.equal(plugin.app.vault.adapter.files.has('.obsidian/app.json'), false);
+
+	setRequestHandler(null);
+});
+
+test('config files are ignored when settings sync is disabled', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([['bettersync/.obsidian/app.json', text('{"c":3}'), 'config-id']]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('config-off');
+	configurePlugin(plugin);
+	plugin.settings.syncConfig = false;
+	plugin.settings.knownRemotePaths = ['.obsidian/app.json'];
+	plugin.settings.fileIds = { '.obsidian/app.json': 'config-id' };
+	plugin.settings.syncedHashes = { 'config-id': hashBytes(text('{"old":true}')) };
+	plugin.app.vault.adapter.files.set('.obsidian/app.json', text('{"local":true}'));
+
+	await plugin.commands[0].callback();
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(b2.files.has('bettersync/.obsidian/app.json'), true);
+
+	notices.length = 0;
+	await plugin.commands[1].callback();
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(readText(plugin.app.vault.adapter.files.get('.obsidian/app.json')), '{"local":true}');
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['.obsidian/app.json']);
+
+	setRequestHandler(null);
+});
+
+test('syncNow keeps an unsynced config edit in a conflict copy', async () => {
+	notices.length = 0;
+	const base = '{"v":0}';
+	const local = '{"v":1}';
+	const remote = '{"v":2}';
+	const b2 = makeMemoryB2([['bettersync/.obsidian/app.json', text(remote), 'config-id']]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('config-conflict');
+	configurePlugin(plugin);
+	plugin.settings.knownRemotePaths = ['.obsidian/app.json'];
+	plugin.settings.fileIds = { '.obsidian/app.json': 'config-id' };
+	plugin.settings.syncedHashes = { 'config-id': hashBytes(text(base)) };
+	plugin.app.vault.adapter.files.set('.obsidian/app.json', text(local));
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(readText(b2.files.get('bettersync/.obsidian/app.json').data), local);
+	const copy = [...plugin.app.vault.adapter.files.keys()]
+		.find((path) => path.startsWith('.obsidian/app (conflict from B2 '));
+	assert.ok(copy);
+	assert.equal(readText(plugin.app.vault.adapter.files.get(copy)), remote);
 
 	setRequestHandler(null);
 });

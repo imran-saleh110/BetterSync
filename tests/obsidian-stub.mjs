@@ -127,6 +127,23 @@ export class Setting {
 		this.texts.push(text);
 		return this;
 	}
+
+	addToggle(setup) {
+		const toggle = {
+			value: false,
+			setValue(value) {
+				this.value = value;
+				return this;
+			},
+			onChange(callback) {
+				this.callback = callback;
+				return this;
+			},
+		};
+		setup(toggle);
+		this.toggle = toggle;
+		return this;
+	}
 }
 
 export class ItemView {
@@ -190,6 +207,58 @@ export function makeApp() {
 			return { path };
 		},
 	};
+	const adapterFiles = new Map();
+	const normalized = (path) => path.replace(/^\/+|\/+$/g, '');
+	const parentOf = (path) => normalized(path).split('/').slice(0, -1).join('/');
+	const adapter = {
+		files: adapterFiles,
+		async list(path) {
+			const prefix = normalized(path);
+			const base = prefix ? `${prefix}/` : '';
+			const listed = [];
+			const dirs = new Set();
+			for (const name of adapterFiles.keys()) {
+				if (!name.startsWith(base)) continue;
+				const rest = name.slice(base.length);
+				const slash = rest.indexOf('/');
+				if (slash === -1) listed.push(name);
+				else dirs.add(`${base}${rest.slice(0, slash)}`);
+			}
+			return { files: listed, folders: [...dirs] };
+		},
+		async exists(path) {
+			const name = normalized(path);
+			return adapterFiles.has(name) || folders.has(name)
+				|| [...adapterFiles.keys()].some((key) => key.startsWith(`${name}/`));
+		},
+		async mkdir(path) {
+			folders.add(normalized(path));
+		},
+		async readBinary(path) {
+			const name = normalized(path);
+			if (!adapterFiles.has(name)) throw new Error(`File not found: ${name}`);
+			return adapterFiles.get(name);
+		},
+		async writeBinary(path, data) {
+			const name = normalized(path);
+			adapterFiles.set(name, data);
+			const parent = parentOf(name);
+			if (parent) folders.add(parent);
+		},
+		async rename(oldPath, newPath) {
+			const from = normalized(oldPath);
+			const to = normalized(newPath);
+			if (!adapterFiles.has(from)) throw new Error(`File not found: ${from}`);
+			adapterFiles.set(to, adapterFiles.get(from));
+			adapterFiles.delete(from);
+			const parent = parentOf(to);
+			if (parent) folders.add(parent);
+		},
+		async remove(path) {
+			adapterFiles.delete(normalized(path));
+		},
+	};
+	vault.adapter = adapter;
 	return { workspace, vault };
 }
 

@@ -59,6 +59,7 @@ export interface BetterSyncSettings extends B2Credentials {
 	crdtDocs: Record<string, string>;
 	crdtDocHashes: Record<string, string>;
 	opsSite: string;
+	syncConfig: boolean;
 }
 
 const DEFAULT_SETTINGS: BetterSyncSettings = {
@@ -74,11 +75,31 @@ const DEFAULT_SETTINGS: BetterSyncSettings = {
 	crdtDocs: {},
 	crdtDocHashes: {},
 	opsSite: '',
+	syncConfig: true,
 };
 
 const CRDT_DIR = '.bettersync-crdt/';
 const OPS_DIR = '.bettersync-ops/';
 const BLOBS_DIR = '.bettersync-blobs/';
+const CONFIG_DIR = '.obsidian/';
+const CONFIG_EXCLUDES = [
+	'.obsidian/workspace.json',
+	'.obsidian/workspace-mobile.json',
+	'.obsidian/cache/',
+	'.obsidian/plugins/bettersync/',
+];
+
+interface SyncFile {
+	path: string;
+	config?: boolean;
+}
+
+const isConfigPath = (path: string): boolean => path.startsWith(CONFIG_DIR);
+const isSyncablePath = (path: string, syncConfig: boolean): boolean => {
+	if (!isConfigPath(path)) return true;
+	if (!syncConfig) return false;
+	return !CONFIG_EXCLUDES.some((excluded) => path === excluded || path.startsWith(excluded));
+};
 
 const isTextNote = (path: string): boolean => path.toLowerCase().endsWith('.md');
 
@@ -210,6 +231,17 @@ class BetterSyncSettingTab extends PluginSettingTab {
 		addField('Key ID', 'B2 application key ID.', 'keyId');
 		addField('Application key', 'B2 application key.', 'applicationKey', true);
 		addField('Remote prefix', 'Folder inside the bucket.', 'prefix');
+
+		new Setting(containerEl)
+			.setName('Sync Obsidian settings')
+			.setDesc('Sync .obsidian/ files except workspace layouts, caches, and this plugin\'s folder.')
+			.addToggle((toggle) => {
+				toggle.setValue(this.plugin.settings.syncConfig)
+					.onChange(async (value) => {
+						this.plugin.settings.syncConfig = value;
+						await this.plugin.saveSettings();
+					});
+			});
 	}
 }
 
@@ -266,6 +298,79 @@ export default class BetterSyncPlugin extends Plugin {
 		this.setRibbonState(syncing);
 	}
 
+	private async collectLocalFiles(): Promise<Map<string, SyncFile>> {
+		const files: SyncFile[] = this.app.vault.getFiles()
+			.filter((file) => !isConfigPath(file.path));
+
+		if (this.settings.syncConfig) {
+			const walk = async (folder: string): Promise<void> => {
+				let listing;
+				try {
+					listing = await this.app.vault.adapter.list(folder);
+				} catch {
+					return;
+				}
+				const join = (name: string): string => name.startsWith(`${folder}/`)
+					? name
+					: `${folder}/${name}`.replace(/^\/+/, '');
+				for (const name of listing.files) {
+					const path = join(name);
+					if (isSyncablePath(path, true)) files.push({ path, config: true });
+				}
+				for (const name of listing.folders) {
+					const path = join(name);
+					if (isSyncablePath(path, true)) await walk(path);
+				}
+			};
+			await walk(CONFIG_DIR.replace(/\/$/, ''));
+		}
+
+		return new Map(files.map((file) => [file.path, file]));
+	}
+
+	private async readLocalFile(file: SyncFile): Promise<ArrayBuffer> {
+		return file.config
+			? this.app.vault.adapter.readBinary(file.path)
+			: this.app.vault.readBinary(file as TFile);
+	}
+
+	private async writeLocalFile(path: string, data: ArrayBuffer, file?: SyncFile): Promise<void> {
+		if (isConfigPath(path)) {
+			await this.ensureConfigFolder(path);
+			await this.app.vault.adapter.writeBinary(path, data);
+		} else if (file && !file.config) {
+			await this.app.vault.modifyBinary(file as TFile, data);
+		} else {
+			await this.ensureParentFolder(path);
+			await this.app.vault.createBinary(path, data);
+		}
+	}
+
+	private async renameLocalFile(file: SyncFile, path: string): Promise<void> {
+		if (file.config) {
+			await this.ensureConfigFolder(path);
+			await this.app.vault.adapter.rename(file.path, path);
+		} else {
+			await this.app.vault.rename(file as TFile, path);
+		}
+		file.path = path;
+	}
+
+	private async deleteLocalFile(file: SyncFile): Promise<void> {
+		if (file.config) {
+			await this.app.vault.adapter.remove(file.path);
+		} else {
+			await this.app.vault.delete(file as TFile);
+		}
+	}
+
+	private async ensureConfigFolder(path: string): Promise<void> {
+		const folder = path.split('/').slice(0, -1).join('/');
+		if (folder && !await this.app.vault.adapter.exists(folder)) {
+			await this.app.vault.adapter.mkdir(folder);
+		}
+	}
+
 	async syncNow(): Promise<void> {
 		if (this.syncing) return;
 		this.setSyncing(true);
@@ -311,7 +416,7 @@ export default class BetterSyncPlugin extends Plugin {
 		const upload = await getUploadUrl(auth, bucket.bucketId, b2Request);
 		this.log('Uploading files');
 
-		const localFiles = new Map(this.app.vault.getFiles().map((file) => [file.path, file]));
+		const localFiles = await this.collectLocalFiles();
 		const fileIds = { ...this.settings.fileIds };
 		const syncedHashes = { ...this.settings.syncedHashes };
 		const crdtDocs = { ...this.settings.crdtDocs };
@@ -336,12 +441,10 @@ export default class BetterSyncPlugin extends Plugin {
 		failed += appliedDeletes.failed;
 
 		for (const file of localFiles.values()) {
-			if (file.path.startsWith('.obsidian/') || file.path.startsWith(OPS_DIR)
-				|| file.path.startsWith(BLOBS_DIR) || file.path.startsWith(CRDT_DIR)) continue;
 			const remoteName = `${remotePrefix}${file.path}`;
 			let newBlobHash: string | undefined;
 			try {
-				const data = await this.app.vault.readBinary(file);
+				const data = await this.readLocalFile(file);
 				const hash = await sha1Hex(data);
 				const remoteFile = remoteFiles.get(remoteName);
 				const remoteHash = contentHash(remoteFile);
@@ -371,8 +474,8 @@ export default class BetterSyncPlugin extends Plugin {
 					}
 				}
 
-				const textNote = isTextNote(file.path);
-				const binary = isBinaryFile(file.path);
+				const textNote = !file.config && isTextNote(file.path);
+				const binary = !file.config && isBinaryFile(file.path);
 				const sidecarName = crdtSidecarName(remotePrefix, id);
 				const crdtReady = Boolean(crdtDocs[id] && remoteFiles.has(sidecarName));
 				if (remoteHash === hash && (!remoteFile?.id || remoteFile.id === id)
@@ -392,7 +495,7 @@ export default class BetterSyncPlugin extends Plugin {
 						new TextDecoder().decode(data), false, crdtDocs, crdtDocHashes,
 					);
 					if (cr.text !== new TextDecoder().decode(data)) {
-						await this.app.vault.modifyBinary(file, cr.data);
+						await this.writeLocalFile(file.path, cr.data, file);
 						this.log(`Merged: ${file.path}`);
 					}
 					let didUpload = false;
@@ -466,6 +569,10 @@ export default class BetterSyncPlugin extends Plugin {
 		this.log('Deleting removed files from B2');
 		for (const localPath of previouslyKnown) {
 			if (currentPaths.has(localPath)) continue;
+			if (!isSyncablePath(localPath, this.settings.syncConfig)) {
+				currentPaths.add(localPath);
+				continue;
+			}
 			const remoteName = `${remotePrefix}${localPath}`;
 			if (localFiles.has(localPath)) {
 				if (remoteFiles.has(remoteName)) currentPaths.add(localPath);
@@ -578,7 +685,7 @@ export default class BetterSyncPlugin extends Plugin {
 		this.log(`Remote file list: ${remoteFiles.size} files`);
 		this.log('Downloading files');
 
-		const localFiles = new Map(this.app.vault.getFiles().map((file) => [file.path, file]));
+		const localFiles = await this.collectLocalFiles();
 		const fileIds = { ...this.settings.fileIds };
 		const syncedHashes = { ...this.settings.syncedHashes };
 		const crdtDocs = { ...this.settings.crdtDocs };
@@ -600,9 +707,9 @@ export default class BetterSyncPlugin extends Plugin {
 		for (const [remoteName, remoteFile] of remoteFiles) {
 			if (!remoteName.startsWith(remotePrefix)) continue;
 			const localPath = remoteName.slice(remotePrefix.length);
-			if (!localPath || localPath.startsWith('.obsidian/') || localPath.startsWith(CRDT_DIR)
-				|| localPath.startsWith(OPS_DIR) || localPath.startsWith(BLOBS_DIR)
-				|| localPath.split('/').includes('..')) continue;
+			if (!localPath || !isSyncablePath(localPath, this.settings.syncConfig)
+				|| localPath.startsWith(CRDT_DIR) || localPath.startsWith(OPS_DIR)
+				|| localPath.startsWith(BLOBS_DIR) || localPath.split('/').includes('..')) continue;
 			const remoteHash = contentHash(remoteFile);
 
 			const existing = localFiles.get(localPath);
@@ -612,11 +719,10 @@ export default class BetterSyncPlugin extends Plugin {
 				if (renamedFrom) {
 					const [oldPath] = renamedFrom;
 					const oldFile = localFiles.get(oldPath)!;
-					const oldHash = await sha1Hex(await this.app.vault.readBinary(oldFile));
+					const oldHash = await sha1Hex(await this.readLocalFile(oldFile));
 					if (oldHash === remoteHash) {
 						try {
-							await this.ensureParentFolder(localPath);
-							await this.app.vault.rename(oldFile, localPath);
+							await this.renameLocalFile(oldFile, localPath);
 							localFiles.delete(oldPath);
 							localFiles.set(localPath, oldFile);
 							delete fileIds[oldPath];
@@ -642,7 +748,7 @@ export default class BetterSyncPlugin extends Plugin {
 				let localData: ArrayBuffer | undefined;
 				let localHash: string | undefined;
 				if (file) {
-					localData = await this.app.vault.readBinary(file);
+					localData = await this.readLocalFile(file);
 					localHash = await sha1Hex(localData);
 					if (localHash === remoteHash) {
 						const id = remoteFile.id ?? fileIds[localPath] ?? randomUUID();
@@ -663,7 +769,7 @@ export default class BetterSyncPlugin extends Plugin {
 				const id = remoteFile.id ?? fileIds[localPath] ?? randomUUID();
 				const sidecarName = crdtSidecarName(remotePrefix, id);
 				const crdtReady = Boolean(crdtDocs[id] && remoteFiles.has(sidecarName));
-				const textNote = isTextNote(localPath);
+				const textNote = !file?.config && isTextNote(localPath);
 				const baseline = syncedHashes[id];
 				const conflict = Boolean(file && localData && localHash && baseline
 					&& localHash !== baseline && remoteHash !== baseline);
@@ -673,12 +779,7 @@ export default class BetterSyncPlugin extends Plugin {
 						auth, bucket, remoteFiles, remotePrefix, remoteName, id,
 						localData ? new TextDecoder().decode(localData) : undefined, true, crdtDocs, crdtDocHashes,
 					);
-					await this.ensureParentFolder(localPath);
-					if (file instanceof TFile) {
-						await this.app.vault.modifyBinary(file, cr.data);
-					} else {
-						await this.app.vault.createBinary(localPath, cr.data);
-					}
+					await this.writeLocalFile(localPath, cr.data, file);
 					crdtDocs[id] = cr.sidecar;
 					crdtDocHashes[id] = cr.sidecarHash;
 					fileIds[localPath] = id;
@@ -695,12 +796,7 @@ export default class BetterSyncPlugin extends Plugin {
 
 				const remote = await this.readRemoteData(auth, bucket, remoteFiles, remotePrefix, remoteName);
 				const data = remote.data;
-				await this.ensureParentFolder(localPath);
-				if (file instanceof TFile) {
-					await this.app.vault.modifyBinary(file, data);
-				} else {
-					await this.app.vault.createBinary(localPath, data);
-				}
+				await this.writeLocalFile(localPath, data, file);
 				fileIds[localPath] = id;
 				syncedHashes[id] = remote.hash;
 				downloaded++;
@@ -715,6 +811,10 @@ export default class BetterSyncPlugin extends Plugin {
 		this.log('Deleting removed files');
 		for (const localPath of previouslyKnown) {
 			if (currentPaths.has(localPath)) continue;
+			if (!isSyncablePath(localPath, this.settings.syncConfig)) {
+				currentPaths.add(localPath);
+				continue;
+			}
 			const file = localFiles.get(localPath);
 			if (!file) continue;
 			const id = fileIds[localPath];
@@ -722,7 +822,7 @@ export default class BetterSyncPlugin extends Plugin {
 			const oldCrdt = id ? crdtDocs[id] : undefined;
 			const oldCrdtHash = id ? crdtDocHashes[id] : undefined;
 			try {
-				await this.app.vault.delete(file);
+				await this.deleteLocalFile(file);
 				delete fileIds[localPath];
 				if (id) {
 					delete syncedHashes[id];
@@ -788,7 +888,7 @@ export default class BetterSyncPlugin extends Plugin {
 
 	private async applyRemoteDeletes(
 		remoteFiles: Map<string, B2RemoteFile>,
-		localFiles: Map<string, TFile>,
+		localFiles: Map<string, SyncFile>,
 		fileIds: Record<string, string>,
 		syncedHashes: Record<string, string>,
 		crdtDocs: Record<string, string>,
@@ -806,16 +906,17 @@ export default class BetterSyncPlugin extends Plugin {
 			const entry = Object.entries(fileIds).find(([, fileId]) => fileId === id);
 			if (!entry) continue;
 			const [path] = entry;
+			if (!isSyncablePath(path, this.settings.syncConfig)) continue;
 			const file = localFiles.get(path);
 			if (!file) continue;
 			try {
-				const data = await this.app.vault.readBinary(file);
+				const data = await this.readLocalFile(file);
 				const hash = await sha1Hex(data);
 				if (syncedHashes[id] && hash !== syncedHashes[id]) {
 					const copyPath = await this.createConflictCopy(path, data, 'B2');
 					this.log(`Conflict copy: ${copyPath}`);
 				}
-				await this.app.vault.delete(file);
+				await this.deleteLocalFile(file);
 				localFiles.delete(path);
 				delete fileIds[path];
 				delete syncedHashes[id];
@@ -979,8 +1080,13 @@ export default class BetterSyncPlugin extends Plugin {
 			copyPath = `${base} (conflict from ${source} ${stamp} ${counter})${extension}`;
 			counter++;
 		}
-		await this.ensureParentFolder(copyPath);
-		await this.app.vault.createBinary(copyPath, data);
+		if (isConfigPath(path)) {
+			await this.ensureConfigFolder(copyPath);
+			await this.app.vault.adapter.writeBinary(copyPath, data);
+		} else {
+			await this.ensureParentFolder(copyPath);
+			await this.app.vault.createBinary(copyPath, data);
+		}
 		return copyPath;
 	}
 
