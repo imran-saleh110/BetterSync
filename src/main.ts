@@ -36,6 +36,16 @@ import {
 	renderText,
 	serializeDoc,
 } from './crdt';
+import {
+	appendOp,
+	createOpsLog,
+	deserializeOps,
+	latestOps,
+	Op,
+	OpsLog,
+	serializeOps,
+	superseded,
+} from './ops';
 
 export const VIEW_TYPE_BETTERSYNC = 'bettersync-view';
 
@@ -48,6 +58,7 @@ export interface BetterSyncSettings extends B2Credentials {
 	crdtSite: string;
 	crdtDocs: Record<string, string>;
 	crdtDocHashes: Record<string, string>;
+	opsSite: string;
 }
 
 const DEFAULT_SETTINGS: BetterSyncSettings = {
@@ -62,14 +73,19 @@ const DEFAULT_SETTINGS: BetterSyncSettings = {
 	crdtSite: '',
 	crdtDocs: {},
 	crdtDocHashes: {},
+	opsSite: '',
 };
 
 const CRDT_DIR = '.bettersync-crdt/';
+const OPS_DIR = '.bettersync-ops/';
 
 const isTextNote = (path: string): boolean => path.toLowerCase().endsWith('.md');
 
 const crdtSidecarName = (remotePrefix: string, id: string): string =>
 	`${remotePrefix}${CRDT_DIR}${encodeURIComponent(id)}.json`;
+
+const opsLogName = (remotePrefix: string, site: string): string =>
+	`${remotePrefix}${OPS_DIR}${encodeURIComponent(site)}.json`;
 
 type TextFieldKey = 'bucket' | 'keyId' | 'applicationKey' | 'prefix';
 
@@ -286,8 +302,19 @@ export default class BetterSyncPlugin extends Plugin {
 		let deleted = 0;
 		let failed = 0;
 
+		const opsLogs = await this.readOpsLogs(auth, bucket, remoteFiles, remotePrefix);
+		const ownLog = this.ownOpsLog(opsLogs);
+		if (!opsLogs.includes(ownLog)) opsLogs.push(ownLog);
+		const opsStart = ownLog.q;
+		const appliedDeletes = await this.applyRemoteDeletes(
+			remoteFiles, localFiles, fileIds, syncedHashes, crdtDocs, crdtDocHashes,
+			currentPaths, this.remoteDeletes(opsLogs),
+		);
+		deleted += appliedDeletes.deleted;
+		failed += appliedDeletes.failed;
+
 		for (const file of localFiles.values()) {
-			if (file.path.startsWith('.obsidian/')) continue;
+			if (file.path.startsWith('.obsidian/') || file.path.startsWith(OPS_DIR)) continue;
 			const remoteName = `${remotePrefix}${file.path}`;
 			try {
 				const data = await this.app.vault.readBinary(file);
@@ -311,6 +338,7 @@ export default class BetterSyncPlugin extends Plugin {
 						delete fileIds[oldPath];
 						fileIds[file.path] = oldId;
 						id = oldId;
+						appendOp(ownLog, 'move', id, { path: file.path, from: oldPath, hash });
 						this.log(`Renamed: ${oldPath} -> ${file.path}`);
 					} else {
 						id = randomUUID();
@@ -351,6 +379,7 @@ export default class BetterSyncPlugin extends Plugin {
 						didUpload = true;
 					}
 					if (didUpload) {
+						appendOp(ownLog, 'put', id, { path: file.path, hash: cr.hash });
 						uploaded++;
 						this.log(`Uploaded: ${file.path}`);
 					} else {
@@ -373,6 +402,7 @@ export default class BetterSyncPlugin extends Plugin {
 				}
 
 				await uploadFile(upload, remoteName, data, hash, b2Request, id);
+				appendOp(ownLog, 'put', id, { path: file.path, hash });
 				syncedHashes[id] = hash;
 				uploaded++;
 				currentPaths.add(file.path);
@@ -409,6 +439,12 @@ export default class BetterSyncPlugin extends Plugin {
 				if (!oldId && remoteFile.id) delete syncedHashes[remoteFile.id];
 				const sidecar = oldId ? remoteFiles.get(crdtSidecarName(remotePrefix, oldId)) : undefined;
 				if (sidecar) await deleteFile(auth, sidecar.fileName, sidecar.fileId, b2Request);
+				const deleteId = oldId ?? remoteFile.id;
+				const movedInThisSync = deleteId && ownLog.o.some((op) =>
+					op.q > opsStart && op.k === 'move' && op.id === deleteId);
+				if (deleteId && !movedInThisSync) {
+					appendOp(ownLog, 'delete', deleteId, { path: localPath });
+				}
 				deleted++;
 				this.log(`Deleted from B2: ${localPath}`);
 			} catch (error) {
@@ -430,6 +466,15 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings.syncedHashes = syncedHashes;
 		this.settings.crdtDocs = crdtDocs;
 		this.settings.crdtDocHashes = crdtDocHashes;
+		if (ownLog.q !== opsStart) {
+			try {
+				await this.writeOpsLog(upload, remotePrefix, ownLog);
+			} catch (error) {
+				failed++;
+				const detail = error instanceof Error ? error.message : String(error);
+				this.log(`Failed to write operation log (${detail})`);
+			}
+		}
 		await this.saveSettings();
 
 		return { uploaded, deleted, skipped, failed };
@@ -489,11 +534,19 @@ export default class BetterSyncPlugin extends Plugin {
 		let deleted = 0;
 		let failed = 0;
 
+		const opsLogs = await this.readOpsLogs(auth, bucket, remoteFiles, remotePrefix);
+		const appliedDeletes = await this.applyRemoteDeletes(
+			remoteFiles, localFiles, fileIds, syncedHashes, crdtDocs, crdtDocHashes,
+			currentPaths, this.remoteDeletes(opsLogs),
+		);
+		deleted += appliedDeletes.deleted;
+		failed += appliedDeletes.failed;
+
 		for (const [remoteName, remoteFile] of remoteFiles) {
 			if (!remoteName.startsWith(remotePrefix)) continue;
 			const localPath = remoteName.slice(remotePrefix.length);
 			if (!localPath || localPath.startsWith('.obsidian/') || localPath.startsWith(CRDT_DIR)
-				|| localPath.split('/').includes('..')) continue;
+				|| localPath.startsWith(OPS_DIR) || localPath.split('/').includes('..')) continue;
 
 			const existing = localFiles.get(localPath);
 			if (!existing && remoteFile.id) {
@@ -643,6 +696,98 @@ export default class BetterSyncPlugin extends Plugin {
 		return { downloaded, deleted, skipped, failed };
 	}
 
+	private async readOpsLogs(
+		auth: B2Auth,
+		bucket: B2Bucket,
+		remoteFiles: Map<string, B2RemoteFile>,
+		remotePrefix: string,
+	): Promise<OpsLog[]> {
+		const logs: OpsLog[] = [];
+		const dir = `${remotePrefix}${OPS_DIR}`;
+		for (const [name] of remoteFiles) {
+			if (!name.startsWith(dir) || !name.endsWith('.json')) continue;
+			try {
+				const data = await downloadFile(auth, bucket.bucketName, name, b2Request);
+				logs.push(deserializeOps(new TextDecoder().decode(data)));
+			} catch (error) {
+				this.log(`Ignoring unreadable operation log: ${name}`);
+			}
+		}
+		return logs;
+	}
+
+	private ownOpsLog(logs: OpsLog[]): OpsLog {
+		return logs.find((log) => log.s === this.settings.opsSite) ?? createOpsLog(this.settings.opsSite);
+	}
+
+	private remoteDeletes(logs: OpsLog[]): Map<string, Op> {
+		const all = logs.flatMap((log) => log.o);
+		const deletes = new Map<string, Op>();
+		for (const op of latestOps(logs)) {
+			if (op.k !== 'delete' || op.s === this.settings.opsSite) continue;
+			if (superseded(op, all)) continue;
+			deletes.set(op.id, op);
+		}
+		return deletes;
+	}
+
+	private async applyRemoteDeletes(
+		remoteFiles: Map<string, B2RemoteFile>,
+		localFiles: Map<string, TFile>,
+		fileIds: Record<string, string>,
+		syncedHashes: Record<string, string>,
+		crdtDocs: Record<string, string>,
+		crdtDocHashes: Record<string, string>,
+		currentPaths: Set<string>,
+		deletes: Map<string, Op>,
+	): Promise<{ deleted: number; failed: number }> {
+		const remoteIds = new Set(
+			[...remoteFiles.values()].map((file) => file.id).filter((id): id is string => Boolean(id)),
+		);
+		let deleted = 0;
+		let failed = 0;
+		for (const [id] of deletes) {
+			if (remoteIds.has(id)) continue;
+			const entry = Object.entries(fileIds).find(([, fileId]) => fileId === id);
+			if (!entry) continue;
+			const [path] = entry;
+			const file = localFiles.get(path);
+			if (!file) continue;
+			try {
+				const data = await this.app.vault.readBinary(file);
+				const hash = await sha1Hex(data);
+				if (syncedHashes[id] && hash !== syncedHashes[id]) {
+					const copyPath = await this.createConflictCopy(path, data, 'B2');
+					this.log(`Conflict copy: ${copyPath}`);
+				}
+				await this.app.vault.delete(file);
+				localFiles.delete(path);
+				delete fileIds[path];
+				delete syncedHashes[id];
+				delete crdtDocs[id];
+				delete crdtDocHashes[id];
+				currentPaths.delete(path);
+				deleted++;
+				this.log(`Deleted: ${path} (remote delete)`);
+			} catch (error) {
+				failed++;
+				const detail = error instanceof Error ? error.message : String(error);
+				this.log(`Failed to apply delete: ${path} (${detail})`);
+			}
+		}
+		return { deleted, failed };
+	}
+
+	private async writeOpsLog(
+		upload: B2UploadAuth,
+		remotePrefix: string,
+		log: OpsLog,
+	): Promise<void> {
+		const data = new TextEncoder().encode(serializeOps(log)).buffer as ArrayBuffer;
+		const hash = await sha1Hex(data);
+		await uploadFile(upload, opsLogName(remotePrefix, log.s), data, hash, b2Request);
+	}
+
 	private async buildCrdtText(
 		auth: B2Auth,
 		bucket: B2Bucket,
@@ -764,6 +909,10 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
 		if (!this.settings.crdtSite) {
 			this.settings.crdtSite = randomUUID();
+			await this.saveSettings();
+		}
+		if (!this.settings.opsSite) {
+			this.settings.opsSite = randomUUID();
 			await this.saveSettings();
 		}
 	}

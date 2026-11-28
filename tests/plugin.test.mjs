@@ -252,7 +252,7 @@ test('syncNow uploads changed files and skips unchanged ones', async () => {
 	await plugin.commands[0].callback();
 
 	const uploadRequest = requests.find((request) => request.url === 'https://upload.example');
-	assert.equal(requests.length, 4);
+	assert.equal(requests.length, 5);
 	assert.ok(requests.every((request) => request.headers.Authorization));
 	assert.equal(uploadRequest.headers['X-Bz-File-Name'], 'bettersync%2Fnew.txt');
 	assert.equal(uploadRequest.headers['X-Bz-Content-Sha1'], worldHash);
@@ -999,8 +999,9 @@ test('syncNow bootstraps a CRDT sidecar for a text note and repeats as a no-op',
 	await plugin.commands[0].callback();
 
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
-	assert.equal(b2.files.size, 2);
+	assert.equal(b2.files.size, 3);
 	assert.ok(b2.files.has('bettersync/.bettersync-crdt/stable-id.json'));
+	assert.ok([...b2.files.keys()].some((name) => name.startsWith('bettersync/.bettersync-ops/')));
 	assert.equal(readText(b2.files.get('bettersync/note.md').data), 'base');
 	assert.ok(plugin.settings.crdtDocs['stable-id']);
 	assert.equal(plugin.settings.crdtDocHashes['stable-id'], hashOf(plugin.settings.crdtDocs['stable-id']));
@@ -1008,7 +1009,7 @@ test('syncNow bootstraps a CRDT sidecar for a text note and repeats as a no-op',
 	notices.length = 0;
 	await plugin.commands[0].callback();
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 1 unchanged, 0 failed']);
-	assert.equal(b2.files.size, 2);
+	assert.equal(b2.files.size, 3);
 
 	setRequestHandler(null);
 });
@@ -1068,7 +1069,7 @@ test('syncNow falls back to a conflict copy for text notes with no CRDT sidecar'
 	assert.equal(readText(conflict.data), 'remote');
 	assert.equal(readText(plugin.app.vault.files.find((file) => file.path === 'note.md').data), 'local');
 	assert.ok(plugin.logs.some((entry) => entry.startsWith('Conflict copy:')));
-	assert.equal(b2.files.size, 1);
+	assert.equal(b2.files.size, 2);
 
 	setRequestHandler(null);
 });
@@ -1102,6 +1103,129 @@ test('downloadNow restores a missing text note from its CRDT sidecar', async () 
 	assert.ok(plugin.settings.crdtDocs['stable-id']);
 	assert.equal(JSON.parse(plugin.settings.crdtDocs['stable-id']).a.length, JSON.parse(sidecar).a.length);
 	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('syncNow records puts, moves and deletes in the vault operation log', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([['bettersync/note.txt', 'base', 'stable-id']]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('ops-record');
+	configurePlugin(plugin);
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hashOf('base') };
+	plugin.app.vault.files.push(new TFile('note.txt', text('base')));
+
+	await plugin.commands[0].callback();
+	assert.equal([...b2.files.keys()].some((name) => name.startsWith('bettersync/.bettersync-ops/')), false);
+
+	await plugin.app.vault.rename(plugin.app.vault.files[0], 'moved.txt');
+	await plugin.commands[0].callback();
+
+	await plugin.app.vault.delete(plugin.app.vault.files[0]);
+	await plugin.commands[0].callback();
+
+	plugin.app.vault.files.push(new TFile('new.txt', text('fresh')));
+	await plugin.commands[0].callback();
+
+	const logName = [...b2.files.keys()].find((name) => name.startsWith('bettersync/.bettersync-ops/'));
+	assert.ok(logName);
+	const log = JSON.parse(readText(b2.files.get(logName).data));
+	assert.equal(log.s, plugin.settings.opsSite);
+	assert.equal(log.q, 4);
+	assert.deepEqual(log.o.map((op) => op.k), ['move', 'put', 'delete', 'put']);
+	assert.deepEqual(log.o[0], { ...log.o[0], f: 'note.txt', p: 'moved.txt' });
+	assert.equal(log.o[3].h, hashOf('fresh'));
+
+	setRequestHandler(null);
+});
+
+test('downloadNow preserves an unsynced edit as a conflict copy when another vault deleted the file', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([['bettersync/note.txt', 'base', 'stable-id']]);
+	setRequestHandler(b2.handler);
+	const one = await makePlugin('ops-delete-one');
+	const two = await makePlugin('ops-delete-two');
+	for (const plugin of [one, two]) {
+		configurePlugin(plugin);
+		plugin.settings.knownRemotePaths = ['note.txt'];
+		plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+		plugin.settings.syncedHashes = { 'stable-id': hashOf('base') };
+		plugin.app.vault.files.push(new TFile('note.txt', text('base')));
+	}
+
+	await one.app.vault.delete(one.app.vault.files[0]);
+	await one.commands[0].callback();
+	assert.equal(b2.files.has('bettersync/note.txt'), false);
+
+	two.app.vault.files[0].data = text('edited offline');
+	notices.length = 0;
+	await two.commands[1].callback();
+
+	const conflict = two.app.vault.files.find((file) => file.path.includes('(conflict from B2'));
+	assert.ok(conflict);
+	assert.equal(readText(conflict.data), 'edited offline');
+	assert.equal(two.app.vault.files.some((file) => file.path === 'note.txt'), false);
+	assert.ok(two.logs.includes('Deleted: note.txt (remote delete)'));
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 1 deleted, 0 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('syncNow preserves an unsynced edit when another vault has already deleted the file', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([['bettersync/note.txt', 'base', 'stable-id']]);
+	setRequestHandler(b2.handler);
+	const one = await makePlugin('ops-upload-one');
+	const two = await makePlugin('ops-upload-two');
+	for (const plugin of [one, two]) {
+		configurePlugin(plugin);
+		plugin.settings.knownRemotePaths = ['note.txt'];
+		plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+		plugin.settings.syncedHashes = { 'stable-id': hashOf('base') };
+		plugin.app.vault.files.push(new TFile('note.txt', text('base')));
+	}
+
+	await one.app.vault.delete(one.app.vault.files[0]);
+	await one.commands[0].callback();
+
+	two.app.vault.files[0].data = text('edited offline');
+	notices.length = 0;
+	await two.commands[0].callback();
+
+	const conflict = two.app.vault.files.find((file) => file.path.includes('(conflict from B2'));
+	assert.ok(conflict);
+	assert.equal(readText(conflict.data), 'edited offline');
+	assert.equal(two.app.vault.files.some((file) => file.path === 'note.txt'), false);
+	assert.deepEqual(b2.files.has('bettersync/note.txt'), false);
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 1 deleted, 0 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('downloadNow ignores a delete operation while the file still exists on B2', async () => {
+	notices.length = 0;
+	const log = JSON.stringify({
+		s: 'other-vault',
+		q: 1,
+		o: [{ t: 1, s: 'other-vault', q: 1, k: 'delete', id: 'stable-id', p: 'note.txt' }],
+	});
+	const b2 = makeMemoryB2([
+		['bettersync/note.txt', 'base', 'stable-id'],
+		['bettersync/.bettersync-ops/other-vault.json', log],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('ops-stale-delete');
+	configurePlugin(plugin);
+	plugin.app.vault.files.push(new TFile('note.txt', text('base')));
+
+	await plugin.commands[1].callback();
+
+	assert.equal(plugin.app.vault.files.some((file) => file.path === 'note.txt'), true);
+	assert.equal(plugin.app.vault.files.some((file) => file.path.includes('conflict')), false);
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 1 unchanged, 0 failed']);
 
 	setRequestHandler(null);
 });
