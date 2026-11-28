@@ -1,6 +1,8 @@
 node_modules/
 main.js
+tests/.build/
 *.tmp
 AGENT.md
 ObsidianVault-1/
 ObsidianVault-2/
+backblaze.env

@@ -1,13 +1,14 @@
 {
   "name": "bettersync",
   "version": "1.0.0",
-  "description": "Minimal bidirectional Dropbox sync for Obsidian vaults",
+  "description": "Backblaze B2 sync for Obsidian vaults",
   "main": "main.js",
   "type": "module",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "install:test-vaults": "node scripts/install-test-vaults.mjs"
   },
   "license": "MIT",
   "devDependencies": {
