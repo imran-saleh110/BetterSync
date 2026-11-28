@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { build } from 'esbuild';
+
+await build({
+	entryPoints: ['src/b2.ts'],
+	outfile: 'tests/.build/b2.js',
+	format: 'esm',
+	platform: 'node',
+	bundle: true,
+	logLevel: 'silent',
+});
+
+const {
+	authorizeAccount,
+	findBucket,
+	getUploadUrl,
+	listRemoteFiles,
+	sha1Hex,
+	testB2Connection,
+	uploadFile,
+} = await import('./.build/b2.js');
+
+const credentials = {
+	bucket: 'notes',
+	keyId: 'test-key-id',
+	applicationKey: 'test-application-key',
+};
+
+const auth = {
+	accountId: 'account-id',
+	authorizationToken: 'auth-token',
+	apiUrl: 'https://api.example',
+	downloadUrl: 'https://download.example',
+	bucketId: 'bucket-id',
+	bucketName: 'notes',
+};
+
+const authResponse = {
+	status: 200,
+	json: {
+		accountId: auth.accountId,
+		authorizationToken: auth.authorizationToken,
+		apiInfo: {
+			storageApi: {
+				apiUrl: auth.apiUrl,
+				downloadUrl: auth.downloadUrl,
+				bucketId: auth.bucketId,
+				bucketName: auth.bucketName,
+			},
+		},
+	},
+};
+
+const authWithoutBucket = { ...auth, bucketId: undefined, bucketName: undefined };
+const authResponseWithoutBucket = {
+	...authResponse,
+	json: {
+		accountId: auth.accountId,
+		authorizationToken: auth.authorizationToken,
+		apiInfo: { storageApi: { apiUrl: auth.apiUrl, downloadUrl: auth.downloadUrl } },
+	},
+};
+
+const makeRequest = (responses) => {
+	const calls = [];
+	const request = async (options) => {
+		calls.push(options);
+		const response = responses.shift();
+		if (!response) throw new Error('Unexpected request');
+		return response;
+	};
+	return { calls, request };
+};
+
+test('authorizeAccount sends basic auth and reads the v3 storage API details', async () => {
+	const { calls, request } = makeRequest([authResponse]);
+
+	const result = await authorizeAccount(credentials, request);
+
+	assert.deepEqual(result, auth);
+	assert.equal(calls[0].url, 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account');
+	assert.equal(calls[0].method, 'GET');
+	assert.equal(calls[0].headers.Authorization, `Basic ${btoa('test-key-id:test-application-key')}`);
+});
+
+test('authorizeAccount rejects missing settings', async () => {
+	const { request } = makeRequest([]);
+
+	await assert.rejects(
+		authorizeAccount({ bucket: '', keyId: 'id', applicationKey: '' }, request),
+		/Missing B2 setting: bucket, application key/,
+	);
+});
+
+test('findBucket uses the bucket from a restricted key without listing buckets', async () => {
+	const { calls, request } = makeRequest([]);
+
+	const result = await findBucket(auth, 'notes', request);
+
+	assert.deepEqual(result, { bucketId: 'bucket-id', bucketName: 'notes' });
+	assert.equal(calls.length, 0);
+});
+
+test('findBucket lists buckets when the key does not name one', async () => {
+	const bucket = { bucketId: 'bucket-id', bucketName: 'notes' };
+	const { calls, request } = makeRequest([
+		{ status: 200, json: { buckets: [{ bucketId: 'other-id', bucketName: 'other' }, bucket] } },
+	]);
+
+	const result = await findBucket(authWithoutBucket, 'notes', request);
+
+	assert.deepEqual(result, bucket);
+	assert.equal(calls[0].url, 'https://api.example/b2api/v3/b2_list_buckets');
+	assert.equal(calls[0].method, 'POST');
+	assert.equal(calls[0].headers.Authorization, 'auth-token');
+	assert.deepEqual(JSON.parse(calls[0].body), { accountId: 'account-id', bucketName: 'notes' });
+});
+
+test('testB2Connection returns the bucket when it is accessible', async () => {
+	const { request } = makeRequest([authResponse]);
+
+	const result = await testB2Connection(credentials, request);
+
+	assert.deepEqual(result, { bucketId: 'bucket-id', bucketName: 'notes' });
+});
+
+test('testB2Connection fails clearly when the bucket is missing', async () => {
+	const { request } = makeRequest([authResponseWithoutBucket, { status: 200, json: { buckets: [] } }]);
+
+	await assert.rejects(
+		testB2Connection(credentials, request),
+		/Bucket "notes" was not found or is not accessible\./,
+	);
+});
+
+test('sha1Hex hashes bytes', async () => {
+	const data = new TextEncoder().encode('hello').buffer;
+
+	assert.equal(await sha1Hex(data), 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d');
+});
+
+test('listRemoteFiles follows pagination and returns hashes by file name', async () => {
+	const { calls, request } = makeRequest([
+		{
+			status: 200,
+			json: {
+				files: [{ fileName: 'vault/a.md', contentSha1: 'aaa', size: 1 }],
+				nextFileName: 'vault/b.md',
+			},
+		},
+		{
+			status: 200,
+			json: { files: [{ fileName: 'vault/b.md', contentSha1: 'bbb', size: 2 }] },
+		},
+	]);
+
+	const result = await listRemoteFiles(auth, 'bucket-id', 'vault/', request);
+
+	assert.deepEqual(result, new Map([['vault/a.md', 'aaa'], ['vault/b.md', 'bbb']]));
+	assert.deepEqual(JSON.parse(calls[0].body), { bucketId: 'bucket-id', prefix: 'vault/' });
+	assert.deepEqual(JSON.parse(calls[1].body), {
+		bucketId: 'bucket-id',
+		prefix: 'vault/',
+		startFileName: 'vault/b.md',
+	});
+});
+
+test('getUploadUrl returns upload credentials', async () => {
+	const upload = { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' };
+	const { request } = makeRequest([{ status: 200, json: upload }]);
+
+	assert.deepEqual(await getUploadUrl(auth, 'bucket-id', request), upload);
+});
+
+test('uploadFile sends encoded file name, checksum and bytes', async () => {
+	const upload = { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' };
+	const data = new TextEncoder().encode('hello').buffer;
+	const { calls, request } = makeRequest([{ status: 200, json: { fileId: 'file-id' } }]);
+
+	await uploadFile(upload, 'vault/নোট.md', data, 'checksum', request);
+
+	assert.equal(calls[0].url, 'https://upload.example');
+	assert.equal(calls[0].headers['X-Bz-File-Name'], encodeURIComponent('vault/নোট.md'));
+	assert.equal(calls[0].headers['X-Bz-Content-Sha1'], 'checksum');
+	assert.equal(calls[0].headers.Authorization, 'upload-token');
+	assert.equal(calls[0].body, data);
+	assert.equal(calls[0].contentType, 'b2/x-auto');
+});

@@ -151,7 +151,13 @@ export function makeApp() {
 		getRightLeaf() { return leaf; },
 		revealLeaf(revealed) { leaf.revealed = revealed === leaf; },
 	};
-	return { workspace };
+	const files = [];
+	const vault = {
+		files,
+		getFiles() { return files; },
+		async readBinary(file) { return file.data; },
+	};
+	return { workspace, vault };
 }
 
 export function makeManifest() {

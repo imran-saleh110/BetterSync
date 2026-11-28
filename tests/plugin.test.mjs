@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import https from 'node:https';
 import test from 'node:test';
 import { build } from 'esbuild';
 
@@ -12,6 +14,42 @@ await build({
 	logLevel: 'silent',
 });
 
+const requests = [];
+let requestHandler = null;
+
+const setRequestHandler = (handler) => {
+	requestHandler = handler;
+	requests.length = 0;
+};
+
+https.request = (url, optionsOrCallback, maybeCallback) => {
+	const options = typeof optionsOrCallback === 'function' ? {} : optionsOrCallback;
+	const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback;
+	const target = typeof url === 'string' ? url : `${url.protocol}//${url.host}${url.pathname}${url.search}`;
+	const request = new EventEmitter();
+	const bodyChunks = [];
+	request.write = (chunk) => bodyChunks.push(chunk);
+	request.end = async () => {
+		if (!requestHandler) throw new Error('No request handler configured');
+		const body = Buffer.concat(bodyChunks).toString();
+		requests.push({
+			url: target,
+			method: options.method ?? 'GET',
+			headers: options.headers ?? {},
+			body,
+		});
+		const result = await requestHandler(requests.at(-1));
+		const response = new EventEmitter();
+		response.statusCode = result.status;
+		callback(response);
+		queueMicrotask(() => {
+			response.emit('data', Buffer.from(JSON.stringify(result.json ?? {})));
+			response.emit('end');
+		});
+	};
+	return request;
+};
+
 const { BetterSyncPlugin, notices, makeApp, makeManifest, VIEW_TYPE_BETTERSYNC } =
 	await import('./.build/plugin.js');
 
@@ -24,9 +62,10 @@ const makePlugin = async () => {
 test('plugin registers ribbon, command, view and settings on load', async () => {
 	const plugin = await makePlugin();
 	assert.equal(plugin.ribbonIcons.length, 1);
-	assert.equal(plugin.commands.length, 2);
+	assert.equal(plugin.commands.length, 3);
 	assert.equal(plugin.commands[0].id, 'sync-now');
 	assert.equal(plugin.commands[1].id, 'show-sync-panel');
+	assert.equal(plugin.commands[2].id, 'test-b2-connection');
 	assert.equal(plugin.views[0].type, VIEW_TYPE_BETTERSYNC);
 	assert.equal(plugin.settingTabs.length, 1);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('aria-label'), 'BetterSync: idle');
@@ -51,17 +90,76 @@ test('setSyncing changes the ribbon state and ignores redundant calls', async ()
 	assert.equal(icon.getAttribute('icon'), 'refresh-cw');
 });
 
-test('syncNow reports that sync is not built yet and returns to idle', async () => {
+test('syncNow uploads changed files and skips unchanged ones', async () => {
 	notices.length = 0;
+	const helloHash = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d';
+	const worldHash = '7c211433f02071597741e6ff5a8ea34789abbf43';
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+							bucketId: 'bucket-id',
+							bucketName: 'test-bucket',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
+			return {
+				status: 200,
+				json: { files: [{ fileName: 'bettersync/note.md', contentSha1: helloHash, size: 5 }] },
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_get_upload_url') {
+			return {
+				status: 200,
+				json: { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' },
+			};
+		}
+		if (options.url === 'https://upload.example') {
+			return { status: 200, json: { fileId: 'file-id' } };
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
 	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+	plugin.settings.prefix = 'bettersync';
+	plugin.app.vault.files.push(
+		{ path: 'note.md', data: new TextEncoder().encode('hello').buffer },
+		{ path: 'new.md', data: new TextEncoder().encode('world').buffer },
+	);
 
 	await plugin.commands[0].callback();
 
-	assert.deepEqual(notices, ['BetterSync: sync is not implemented yet']);
+	const uploadRequest = requests.find((request) => request.url === 'https://upload.example');
+	assert.equal(requests.length, 4);
+	assert.ok(requests.every((request) => request.headers.Authorization));
+	assert.equal(uploadRequest.headers['X-Bz-File-Name'], 'bettersync%2Fnew.md');
+	assert.equal(uploadRequest.headers['X-Bz-Content-Sha1'], worldHash);
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 1 unchanged, 0 failed']);
+	assert.deepEqual(plugin.logs, [
+		'Reading remote file list',
+		'Remote file list: 1 files',
+		'Preparing upload',
+		'Uploading files',
+		'Uploaded: new.md',
+		'Upload complete: 1 uploaded, 1 unchanged, 0 failed',
+	]);
 	assert.equal(plugin.syncing, false);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
-	const logItems = plugin.app.workspace.rightLeaf.view.contentEl.children[1].children;
-	assert.deepEqual(logItems.map((item) => item.text), ['Sync is not implemented yet']);
+
+	setRequestHandler(null);
 });
 
 test('settings persist across plugin instances', async () => {
@@ -93,4 +191,55 @@ test('settings tab exposes the four B2 fields', async () => {
 		'Remote prefix',
 	]);
 	assert.equal(tab.containerEl.settings[2].texts[0].inputEl.type, 'password');
+});
+
+test('B2 connection command authorizes, finds the bucket and returns to idle', async () => {
+	notices.length = 0;
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_buckets') {
+			return {
+				status: 200,
+				json: { buckets: [{ bucketId: 'bucket-id', bucketName: 'test-bucket' }] },
+			};
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
+	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+
+	const command = plugin.commands.find((entry) => entry.id === 'test-b2-connection');
+	await command.callback();
+
+	assert.equal(requests.length, 2);
+	assert.equal(requests[0].url, 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account');
+	assert.match(requests[0].headers.Authorization, /^Basic /);
+	assert.equal(requests[1].headers.Authorization, 'auth-token');
+	assert.deepEqual(JSON.parse(requests[1].body), {
+		accountId: 'account-id',
+		bucketName: 'test-bucket',
+	});
+	assert.deepEqual(notices, ['BetterSync: B2 connection OK: bucket test-bucket']);
+	assert.equal(plugin.syncing, false);
+	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
+	assert.deepEqual(plugin.logs, ['B2 connection OK: bucket test-bucket']);
+
+	setRequestHandler(null);
 });
