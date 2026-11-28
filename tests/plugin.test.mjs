@@ -379,7 +379,10 @@ test('syncNow preserves the stable ID when a local file is renamed', async () =>
 	plugin.settings.knownRemotePaths = ['old.txt'];
 	plugin.settings.knownRemoteScope = 'test-bucket/bettersync';
 	plugin.settings.fileIds = { 'old.txt': 'stable-id' };
-	plugin.app.vault.files.push(new TFile('new.txt', hello));
+	plugin.settings.syncedAt = Date.now();
+	const renamed = new TFile('new.txt', hello);
+	renamed.stat.mtime = plugin.settings.syncedAt - 1_000;
+	plugin.app.vault.files.push(renamed);
 
 	await plugin.commands.find((entry) => entry.id === 'sync-now').callback();
 
@@ -391,6 +394,99 @@ test('syncNow preserves the stable ID when a local file is renamed', async () =>
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 1 deleted, 0 unchanged, 0 failed']);
 	assert.deepEqual(plugin.settings.knownRemotePaths, ['new.txt']);
 	assert.deepEqual(plugin.settings.fileIds, { 'new.txt': 'stable-id' });
+
+	setRequestHandler(null);
+});
+
+test('syncNow gives a fresh copy its own ID when the original was deleted before sync', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([['bettersync/note.txt', 'base', 'stable-id']]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('copy-then-delete');
+	configurePlugin(plugin);
+	plugin.settings.opsSite = TEST_SITE;
+	plugin.settings.syncedAt = Date.now();
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hashBytes(text('base')) };
+	const copy = new TFile('copy.txt', text('base'));
+	copy.stat.mtime = plugin.settings.syncedAt + 1_000;
+	plugin.app.vault.files.push(copy);
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 1 deleted, 0 unchanged, 0 failed']);
+	const copyId = b2.files.get('bettersync/copy.txt')?.id;
+	assert.ok(copyId);
+	assert.notEqual(copyId, 'stable-id');
+	assert.equal(b2.files.has('bettersync/note.txt'), false);
+	assert.equal(plugin.settings.fileIds['copy.txt'], copyId);
+	const ops = JSON.parse(readText(b2.files.get('bettersync/.bettersync-ops/test-site.json').data));
+	assert.ok(ops.o.some((op) => op.k === 'delete' && op.id === 'stable-id'));
+	assert.ok(ops.o.some((op) => op.k === 'put' && op.id === copyId));
+	assert.ok(!plugin.logs.some((line) => line.startsWith('Renamed:')));
+
+	setRequestHandler(null);
+});
+
+test('syncNow keeps the original ID on a rename when another copy is new', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([['bettersync/note.txt', 'base', 'stable-id']]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('copy-and-rename');
+	configurePlugin(plugin);
+	plugin.settings.opsSite = TEST_SITE;
+	plugin.settings.syncedAt = Date.now();
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hashBytes(text('base')) };
+	const copy = new TFile('copy.txt', text('base'));
+	copy.stat.mtime = plugin.settings.syncedAt + 1_000;
+	const renamed = new TFile('renamed.txt', text('base'));
+	renamed.stat.mtime = plugin.settings.syncedAt - 1_000;
+	plugin.app.vault.files.push(copy, renamed);
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 2 uploaded, 1 deleted, 0 unchanged, 0 failed']);
+	const copyId = b2.files.get('bettersync/copy.txt')?.id;
+	assert.ok(copyId);
+	assert.notEqual(copyId, 'stable-id');
+	assert.equal(b2.files.get('bettersync/renamed.txt')?.id, 'stable-id');
+	assert.equal(plugin.settings.fileIds['copy.txt'], copyId);
+	assert.equal(plugin.settings.fileIds['renamed.txt'], 'stable-id');
+	const ops = JSON.parse(readText(b2.files.get('bettersync/.bettersync-ops/test-site.json').data));
+	assert.ok(ops.o.some((op) => op.k === 'move' && op.id === 'stable-id' && op.p === 'renamed.txt'));
+	assert.ok(ops.o.some((op) => op.k === 'put' && op.id === copyId));
+	assert.ok(!ops.o.some((op) => op.k === 'delete' && op.id === 'stable-id'));
+	assert.ok(plugin.logs.includes('Renamed: note.txt -> renamed.txt'));
+
+	setRequestHandler(null);
+});
+
+test('downloadNow creates a copied file from B2 with its own stable ID', async () => {
+	notices.length = 0;
+	const b2 = makeMemoryB2([
+		['bettersync/note.txt', 'base', 'stable-note'],
+		['bettersync/copy.txt', 'base', 'stable-copy'],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('copy-download');
+	configurePlugin(plugin);
+	plugin.settings.knownRemotePaths = ['note.txt'];
+	plugin.settings.fileIds = { 'note.txt': 'stable-note' };
+	plugin.settings.syncedHashes = { 'stable-note': hashBytes(text('base')) };
+	plugin.app.vault.files.push(new TFile('note.txt', text('base')));
+
+	await plugin.commands[1].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 1 unchanged, 0 failed']);
+	const copy = plugin.app.vault.files.find((file) => file.path === 'copy.txt');
+	assert.ok(copy);
+	assert.equal(readText(copy.data), 'base');
+	assert.equal(plugin.settings.fileIds['copy.txt'], 'stable-copy');
+	assert.equal(plugin.settings.fileIds['note.txt'], 'stable-note');
+	assert.ok(!plugin.logs.some((line) => line.startsWith('Renamed:')));
 
 	setRequestHandler(null);
 });
@@ -1163,7 +1259,9 @@ test('syncNow records puts, moves and deletes in the vault operation log', async
 	plugin.settings.knownRemotePaths = ['note.txt'];
 	plugin.settings.fileIds = { 'note.txt': 'stable-id' };
 	plugin.settings.syncedHashes = { 'stable-id': hashOf('base') };
-	plugin.app.vault.files.push(new TFile('note.txt', text('base')));
+	const tracked = new TFile('note.txt', text('base'));
+	tracked.stat.mtime = 0;
+	plugin.app.vault.files.push(tracked);
 
 	await plugin.commands[0].callback();
 	assert.equal([...b2.files.keys()].some((name) => name.startsWith('bettersync/.bettersync-ops/')), false);

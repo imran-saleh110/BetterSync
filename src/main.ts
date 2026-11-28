@@ -534,6 +534,14 @@ export default class BetterSyncPlugin extends Plugin {
 		return combinedHeadToken(nextSources);
 	}
 
+	private async isNewSinceLastSync(file: SyncFile): Promise<boolean> {
+		if (!this.settings.syncedAt) return false;
+		const stat = file.config
+			? await this.app.vault.adapter.stat(file.path)
+			: (file as TFile).stat;
+		return Boolean(stat && stat.mtime > this.settings.syncedAt);
+	}
+
 	private async hasLocalChanges(): Promise<boolean> {
 		if (!this.settings.syncedAt) return true;
 		const files = await this.collectLocalFiles();
@@ -653,7 +661,9 @@ export default class BetterSyncPlugin extends Plugin {
 				}
 
 				if (!id) {
-					const renamed = Object.entries(fileIds).find(([oldPath, oldId]) => {
+					// A renamed file keeps its old mtime; a fresh copy gets a new one.
+					const newlyCreated = await this.isNewSinceLastSync(file);
+					const renamed = newlyCreated ? undefined : Object.entries(fileIds).find(([oldPath, oldId]) => {
 						if (localFiles.has(oldPath) || currentPaths.has(oldPath)) return false;
 						const oldRemote = remoteFiles.get(`${remotePrefix}${oldPath}`);
 						return contentHash(oldRemote) === hash && (!oldRemote?.id || oldRemote.id === oldId);
