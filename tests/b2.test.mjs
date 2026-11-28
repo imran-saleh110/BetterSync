@@ -235,7 +235,7 @@ test('uploadFile sends encoded file name, checksum, bytes and stable ID', async 
 	assert.equal(calls[0].headers['X-Bz-Info-betterSync-Id'], 'stable-id');
 	assert.equal(calls[0].headers.Authorization, 'upload-token');
 	assert.equal(calls[0].body, data);
-	assert.equal(calls[0].contentType, 'b2/x-auto');
+	assert.equal(calls[0].headers['Content-Type'], 'b2/x-auto');
 });
 
 test('uploadFile sends blob metadata when provided', async () => {

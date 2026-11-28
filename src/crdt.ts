@@ -2,12 +2,12 @@
 // Each line is an atom with a unique ID and a predecessor. Concurrent inserts
 // are ordered deterministically by ID; deletions are kept as tombstones.
 
-export interface CrdtId {
+interface CrdtId {
 	c: number;
 	s: string;
 }
 
-export interface CrdtAtom {
+interface CrdtAtom {
 	id: CrdtId;
 	after: CrdtId | null;
 	text: string;

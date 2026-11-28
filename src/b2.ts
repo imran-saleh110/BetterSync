@@ -18,16 +18,14 @@ export interface B2Bucket {
 	bucketName: string;
 }
 
-export interface B2RequestOptions {
+interface B2RequestOptions {
 	url: string;
 	method: 'GET' | 'POST';
 	headers: Record<string, string>;
 	body?: string | ArrayBuffer;
-	contentType?: string;
-	throw?: boolean;
 }
 
-export interface B2Response {
+interface B2Response {
 	status: number;
 	json: any;
 	arrayBuffer?: ArrayBuffer;
@@ -49,7 +47,7 @@ async function postJson<T>(
 	token: string,
 	body: unknown,
 	request: B2Request,
-	action = 'B2 request',
+	action: string,
 ): Promise<T> {
 	const response = await request({
 		url,
@@ -59,7 +57,6 @@ async function postJson<T>(
 			'Content-Type': 'application/json',
 		},
 		body: JSON.stringify(body),
-		throw: false,
 	});
 	assertOk(response, action);
 	return response.json as T;
@@ -79,7 +76,6 @@ export async function authorizeAccount(credentials: B2Credentials, request: B2Re
 		url: AUTHORIZE_URL,
 		method: 'GET',
 		headers: { Authorization: `Basic ${basic}` },
-		throw: false,
 	});
 	assertOk(response, 'B2 authorization');
 
@@ -259,9 +255,7 @@ export async function uploadFile(
 			...(id ? { 'X-Bz-Info-betterSync-Id': id } : {}),
 			...(blobHash ? { 'X-Bz-Info-betterSync-Blob': blobHash } : {}),
 		},
-		contentType: 'b2/x-auto',
 		body: data,
-		throw: false,
 	});
 	assertOk(response, 'B2 upload');
 	return typeof response.json?.fileId === 'string' ? response.json.fileId : undefined;

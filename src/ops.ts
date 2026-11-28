@@ -1,7 +1,7 @@
 // A small append-only operation log shared through B2.
 // Each vault owns one log file, so two devices never rewrite the same object.
 
-export type OpKind = 'put' | 'move' | 'delete';
+type OpKind = 'put' | 'move' | 'delete';
 
 export interface Op {
 	t: number; // milliseconds since epoch
@@ -52,7 +52,7 @@ export function deserializeOps(json: string): OpsLog {
 	return { s: data.s, q: data.q, o: data.o as Op[] };
 }
 
-export function newerOp(a: Op, b: Op): boolean {
+function newerOp(a: Op, b: Op): boolean {
 	if (a.t !== b.t) return a.t > b.t;
 	if (a.s !== b.s) return a.s > b.s;
 	return a.q > b.q;

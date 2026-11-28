@@ -50,7 +50,7 @@ import {
 
 export const VIEW_TYPE_BETTERSYNC = 'bettersync-view';
 
-export interface BetterSyncSettings extends B2Credentials {
+interface BetterSyncSettings extends B2Credentials {
 	prefix: string;
 	knownRemotePaths: string[];
 	knownRemoteScope: string;
@@ -282,7 +282,6 @@ const formatLogLine = (message: string): LogLine => {
 
 	if (message.startsWith('Failed to upload: ')) return failure(message, 'Failed to upload: ', 'upload');
 	if (message.startsWith('Failed to download: ')) return failure(message, 'Failed to download: ', 'download');
-	if (message.startsWith('Failed: ')) return failure(message, 'Failed: ', 'sync');
 	if (message.startsWith('Failed to delete from B2: ')) {
 		return failed(`${logPath(message, 'Failed to delete from B2: ')} failed to delete from B2`);
 	}
@@ -295,6 +294,7 @@ const formatLogLine = (message: string): LogLine => {
 	if (message.startsWith('Failed to rename: ')) {
 		return failed(`${logPath(message, 'Failed to rename: ')} failed to rename`);
 	}
+	if (message.startsWith('Failed to write ')) return failed(message);
 	if (message.includes(' failed')) return failed(message);
 
 	return info();
@@ -350,10 +350,6 @@ class BetterSyncView extends ItemView {
 			}).setAttribute('style', `color: ${color}`);
 		}
 		item.createEl('span', { text: line.text });
-	}
-
-	async onClose(): Promise<void> {
-		// Nothing to clean up yet.
 	}
 }
 
@@ -449,10 +445,6 @@ export default class BetterSyncPlugin extends Plugin {
 		this.addSettingTab(new BetterSyncSettingTab(this.app, this));
 
 		this.app.workspace.onLayoutReady(() => { void this.activateView(); });
-	}
-
-	async onunload(): Promise<void> {
-		// The view is detached automatically when the plugin unloads.
 	}
 
 	setSyncing(syncing: boolean): void {

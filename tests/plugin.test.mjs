@@ -235,6 +235,7 @@ test('sync panel shows color-coded status logs without bullets and can clear the
 	plugin.log('Downloaded: d.md');
 	plugin.log('Failed to upload: y.md (boom)');
 	plugin.log('Failed to download: e.md (bang)');
+	plugin.log('Failed to write remote head (offline)');
 	plugin.log('Renamed: old.md -> new.md');
 	plugin.log('Deleted: z.md (remote delete) (conflict copy: z (conflict).md)');
 	plugin.log('Reading remote file list');
@@ -248,12 +249,14 @@ test('sync panel shows color-coded status logs without bullets and can clear the
 		'[SUCCESS] d.md downloaded',
 		'[FAILED] y.md failed to upload (boom)',
 		'[FAILED] e.md failed to download (bang)',
+		'[FAILED] Failed to write remote head (offline)',
 		'[SUCCESS] old.md renamed to new.md',
 		'[SUCCESS] z.md was deleted. there is a conflict copy.',
 		'Reading remote file list',
 	]);
 	assert.ok(items[0].children[0].attrs.style.includes('4caf50'));
 	assert.ok(items[2].children[0].attrs.style.includes('f44336'));
+	assert.ok(items[4].children[0].attrs.style.includes('f44336'));
 
 	const header = view.contentEl.children[0];
 	assert.ok(header.attrs.style.includes('display: flex'));
