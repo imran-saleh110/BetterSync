@@ -241,6 +241,65 @@ const b2Request: B2Request = (options) => new Promise((resolve, reject) => {
 	request.end();
 });
 
+type LogLevel = 'success' | 'failed' | 'info';
+
+interface LogLine {
+	level: LogLevel;
+	text: string;
+}
+
+const logPath = (message: string, prefix: string): string => message.slice(prefix.length).trim();
+
+const formatLogLine = (message: string): LogLine => {
+	const success = (text: string): LogLine => ({ level: 'success', text });
+	const failed = (text: string): LogLine => ({ level: 'failed', text });
+	const info = (): LogLine => ({ level: 'info', text: message });
+
+	if (message.startsWith('Uploaded: ')) return success(`${logPath(message, 'Uploaded: ')} uploaded`);
+	if (message.startsWith('Downloaded: ')) return success(`${logPath(message, 'Downloaded: ')} downloaded`);
+	if (message.startsWith('Merged: ')) return success(`${logPath(message, 'Merged: ')} merged`);
+	if (message.startsWith('Renamed: ')) {
+		const [from, to] = logPath(message, 'Renamed: ').split(' -> ');
+		return to ? success(`${from} renamed to ${to}`) : success(message);
+	}
+	if (message.startsWith('Deleted from B2: ')) return success(`${logPath(message, 'Deleted from B2: ')} was deleted`);
+	if (message.startsWith('Deleted: ')) {
+		const rest = logPath(message, 'Deleted: ');
+		const path = rest.split(' (')[0];
+		return success(`${path} was deleted${rest.includes('conflict copy:') ? '. there is a conflict copy.' : ''}`);
+	}
+	if (message.startsWith('Conflict copy: ')) return success(`conflict copy created: ${logPath(message, 'Conflict copy: ')}`);
+	if (message.startsWith('Upload complete:') || message.startsWith('Download complete:')
+		|| message === 'Compaction complete' || message.startsWith('B2 connection OK')) return success(message);
+
+	const failure = (message: string, prefix: string, action: string): LogLine => {
+		const rest = logPath(message, prefix);
+		const detailAt = rest.lastIndexOf(' (');
+		const path = detailAt >= 0 ? rest.slice(0, detailAt) : rest;
+		const detail = detailAt >= 0 ? rest.slice(detailAt) : '';
+		return failed(`${path} failed to ${action}${detail}`);
+	};
+
+	if (message.startsWith('Failed to upload: ')) return failure(message, 'Failed to upload: ', 'upload');
+	if (message.startsWith('Failed to download: ')) return failure(message, 'Failed to download: ', 'download');
+	if (message.startsWith('Failed: ')) return failure(message, 'Failed: ', 'sync');
+	if (message.startsWith('Failed to delete from B2: ')) {
+		return failed(`${logPath(message, 'Failed to delete from B2: ')} failed to delete from B2`);
+	}
+	if (message.startsWith('Failed to delete: ')) {
+		return failed(`${logPath(message, 'Failed to delete: ')} failed to delete locally`);
+	}
+	if (message.startsWith('Failed to apply delete: ')) {
+		return failed(`${logPath(message, 'Failed to apply delete: ')} failed to delete`);
+	}
+	if (message.startsWith('Failed to rename: ')) {
+		return failed(`${logPath(message, 'Failed to rename: ')} failed to rename`);
+	}
+	if (message.includes(' failed')) return failed(message);
+
+	return info();
+};
+
 class BetterSyncView extends ItemView {
 	private logEl?: HTMLElement;
 
@@ -262,15 +321,35 @@ class BetterSyncView extends ItemView {
 
 	async onOpen(): Promise<void> {
 		this.contentEl.empty();
-		this.contentEl.createEl('h2', { text: 'BetterSync' });
-		this.logEl = this.contentEl.createEl('ul');
-		for (const message of this.plugin.logs) {
-			this.logEl.createEl('li', { text: message });
-		}
+		const header = this.contentEl.createEl('div', { cls: 'bettersync-header' });
+		header.setAttribute('style', 'display: flex; align-items: center; justify-content: space-between;');
+		header.createEl('h2', { text: 'BetterSync' });
+		const clear = header.createEl('button', { text: 'Clear logs' });
+		clear.addEventListener('click', () => this.plugin.clearLogs());
+		this.logEl = this.contentEl.createEl('div', { cls: 'bettersync-logs' });
+		for (const message of this.plugin.logs) this.addLogLine(message);
 	}
 
 	addLog(message: string): void {
-		this.logEl?.createEl('li', { text: message });
+		this.addLogLine(message);
+	}
+
+	clearLogs(): void {
+		this.logEl?.empty();
+	}
+
+	private addLogLine(message: string): void {
+		if (!this.logEl) return;
+		const line = formatLogLine(message);
+		const item = this.logEl.createEl('div');
+		item.setAttribute('style', 'margin-bottom: 0.5em;');
+		if (line.level !== 'info') {
+			const color = line.level === 'success' ? '#4caf50' : '#f44336';
+			item.createEl('span', {
+				text: line.level === 'success' ? '[SUCCESS] ' : '[FAILED] ',
+			}).setAttribute('style', `color: ${color}`);
+		}
+		item.createEl('span', { text: line.text });
 	}
 
 	async onClose(): Promise<void> {
@@ -844,7 +923,7 @@ export default class BetterSyncPlugin extends Plugin {
 				}
 				failed++;
 				const detail = error instanceof Error ? error.message : String(error);
-				this.log(`Failed: ${file.path} (${detail})`);
+				this.log(`Failed to upload: ${file.path} (${detail})`);
 			}
 		}
 
@@ -1114,7 +1193,7 @@ export default class BetterSyncPlugin extends Plugin {
 			} catch (error) {
 				failed++;
 				const detail = error instanceof Error ? error.message : String(error);
-				this.log(`Failed: ${localPath} (${detail})`);
+				this.log(`Failed to download: ${localPath} (${detail})`);
 			}
 		}
 
@@ -1244,9 +1323,10 @@ export default class BetterSyncPlugin extends Plugin {
 			try {
 				const data = await this.readLocalFile(file);
 				const hash = await sha1Hex(data);
+				let conflictCopy = '';
 				if (syncedHashes[id] && hash !== syncedHashes[id]) {
-					const copyPath = await this.createConflictCopy(path, data, 'B2');
-					this.log(`Conflict copy: ${copyPath}`);
+					conflictCopy = await this.createConflictCopy(path, data, 'B2');
+					this.log(`Conflict copy: ${conflictCopy}`);
 				}
 				await this.deleteLocalFile(file);
 				localFiles.delete(path);
@@ -1256,7 +1336,7 @@ export default class BetterSyncPlugin extends Plugin {
 				delete crdtDocHashes[id];
 				currentPaths.delete(path);
 				deleted++;
-				this.log(`Deleted: ${path} (remote delete)`);
+				this.log(`Deleted: ${path} (remote delete)${conflictCopy ? ` (conflict copy: ${conflictCopy})` : ''}`);
 			} catch (error) {
 				failed++;
 				const detail = error instanceof Error ? error.message : String(error);
@@ -1475,6 +1555,11 @@ export default class BetterSyncPlugin extends Plugin {
 	log(message: string): void {
 		this.logs.push(message);
 		this.view?.addLog(message);
+	}
+
+	clearLogs(): void {
+		this.logs = [];
+		this.view?.clearLogs();
 	}
 
 	private setRibbonState(syncing: boolean): void {

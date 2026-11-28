@@ -228,6 +228,43 @@ test('plugin registers ribbon, command, view and settings on load', async () => 
 	assert.equal(plugin.app.workspace.rightLeaf.revealed, true);
 });
 
+test('sync panel shows color-coded status logs without bullets and can clear them', async () => {
+	const plugin = await makePlugin('view-statuses');
+	const view = plugin.app.workspace.rightLeaf.view;
+	plugin.log('Uploaded: x.md');
+	plugin.log('Downloaded: d.md');
+	plugin.log('Failed to upload: y.md (boom)');
+	plugin.log('Failed to download: e.md (bang)');
+	plugin.log('Renamed: old.md -> new.md');
+	plugin.log('Deleted: z.md (remote delete) (conflict copy: z (conflict).md)');
+	plugin.log('Reading remote file list');
+
+	const items = view.logEl.children;
+	assert.equal(view.logEl.tag, 'div');
+	assert.ok(items.every((item) => item.tag === 'div'));
+	assert.ok(items.every((item) => item.attrs.style.includes('margin-bottom')));
+	assert.deepEqual(items.map((item) => item.children.map((span) => span.text).join('')), [
+		'[SUCCESS] x.md uploaded',
+		'[SUCCESS] d.md downloaded',
+		'[FAILED] y.md failed to upload (boom)',
+		'[FAILED] e.md failed to download (bang)',
+		'[SUCCESS] old.md renamed to new.md',
+		'[SUCCESS] z.md was deleted. there is a conflict copy.',
+		'Reading remote file list',
+	]);
+	assert.ok(items[0].children[0].attrs.style.includes('4caf50'));
+	assert.ok(items[2].children[0].attrs.style.includes('f44336'));
+
+	const header = view.contentEl.children[0];
+	assert.ok(header.attrs.style.includes('display: flex'));
+	const clear = header.children.find((child) => child.text === 'Clear logs');
+	assert.ok(clear);
+	clear.listeners.click[0]();
+
+	assert.deepEqual(plugin.logs, []);
+	assert.equal(view.logEl.children.length, 0);
+});
+
 test('setSyncing changes the ribbon state and ignores redundant calls', async () => {
 	const plugin = await makePlugin();
 	const icon = plugin.ribbonIcons[0].el;
@@ -1314,7 +1351,7 @@ test('downloadNow preserves an unsynced edit as a conflict copy when another vau
 	assert.ok(conflict);
 	assert.equal(readText(conflict.data), 'edited offline');
 	assert.equal(two.app.vault.files.some((file) => file.path === 'note.txt'), false);
-	assert.ok(two.logs.includes('Deleted: note.txt (remote delete)'));
+	assert.ok(two.logs.some((line) => line.startsWith('Deleted: note.txt (remote delete) (conflict copy:')));
 	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 1 deleted, 0 unchanged, 0 failed']);
 
 	setRequestHandler(null);

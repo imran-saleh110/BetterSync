@@ -23,6 +23,10 @@ function makeEl() {
 		getAttribute(name) {
 			return this.attrs[name] ?? null;
 		},
+		addEventListener(type, callback) {
+			this.listeners ??= {};
+			(this.listeners[type] ??= []).push(callback);
+		},
 		setIcon(name) {
 			this.attrs.icon = name;
 			return this;
