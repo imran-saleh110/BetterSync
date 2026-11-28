@@ -136,6 +136,7 @@ export interface B2UploadAuth {
 
 export interface B2RemoteFile {
 	fileName: string;
+	fileId: string;
 	contentSha1: string;
 	size: number;
 }
@@ -152,8 +153,8 @@ export async function listRemoteFiles(
 	bucketId: string,
 	prefix: string,
 	request: B2Request,
-): Promise<Map<string, string>> {
-	const remote = new Map<string, string>();
+): Promise<Map<string, B2RemoteFile>> {
+	const remote = new Map<string, B2RemoteFile>();
 	let startFileName: string | undefined;
 
 	do {
@@ -167,12 +168,27 @@ export async function listRemoteFiles(
 			'B2 list file names',
 		);
 		for (const file of data.files ?? []) {
-			if (file.contentSha1) remote.set(file.fileName, file.contentSha1);
+			if (file.fileId && file.contentSha1) remote.set(file.fileName, file);
 		}
 		startFileName = data.nextFileName;
 	} while (startFileName);
 
 	return remote;
+}
+
+export async function deleteFile(
+	auth: B2Auth,
+	fileName: string,
+	fileId: string,
+	request: B2Request,
+): Promise<void> {
+	await postJson(
+		`${auth.apiUrl}/b2api/v3/b2_delete_file_version`,
+		auth.authorizationToken,
+		{ fileName, fileId },
+		request,
+		'B2 delete file',
+	);
 }
 
 export async function getUploadUrl(

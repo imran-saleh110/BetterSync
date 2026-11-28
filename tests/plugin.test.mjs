@@ -119,7 +119,7 @@ test('syncNow uploads changed files and skips unchanged ones', async () => {
 		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
 			return {
 				status: 200,
-				json: { files: [{ fileName: 'bettersync/note.md', contentSha1: helloHash, size: 5 }] },
+				json: { files: [{ fileName: 'bettersync/note.md', fileId: 'note-file-id', contentSha1: helloHash, size: 5 }] },
 			};
 		}
 		if (options.url === 'https://api.example/b2api/v3/b2_get_upload_url') {
@@ -151,17 +151,156 @@ test('syncNow uploads changed files and skips unchanged ones', async () => {
 	assert.ok(requests.every((request) => request.headers.Authorization));
 	assert.equal(uploadRequest.headers['X-Bz-File-Name'], 'bettersync%2Fnew.md');
 	assert.equal(uploadRequest.headers['X-Bz-Content-Sha1'], worldHash);
-	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 1 unchanged, 0 failed']);
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 1 unchanged, 0 failed']);
 	assert.deepEqual(plugin.logs, [
 		'Reading remote file list',
 		'Remote file list: 1 files',
 		'Preparing upload',
 		'Uploading files',
 		'Uploaded: new.md',
-		'Upload complete: 1 uploaded, 1 unchanged, 0 failed',
+		'Deleting removed files from B2',
+		'Upload complete: 1 uploaded, 0 deleted, 1 unchanged, 0 failed',
 	]);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['note.md', 'new.md']);
+	assert.equal(plugin.settings.knownRemoteScope, 'test-bucket/bettersync');
 	assert.equal(plugin.syncing, false);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
+
+	setRequestHandler(null);
+});
+
+test('syncNow deletes known remote files that were removed locally', async () => {
+	notices.length = 0;
+	const helloHash = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d';
+	const hello = new TextEncoder().encode('hello').buffer;
+
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+							bucketId: 'bucket-id',
+							bucketName: 'test-bucket',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
+			return {
+				status: 200,
+				json: {
+					files: [
+						{ fileName: 'bettersync/same.md', fileId: 'same-file-id', contentSha1: helloHash, size: 5 },
+						{ fileName: 'bettersync/gone.md', fileId: 'gone-file-id', contentSha1: helloHash, size: 5 },
+						{ fileName: 'bettersync/unindexed.md', fileId: 'unindexed-file-id', contentSha1: helloHash, size: 5 },
+					],
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_get_upload_url') {
+			return {
+				status: 200,
+				json: { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' },
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_delete_file_version') {
+			return { status: 200, json: { fileId: 'gone-file-id' } };
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
+	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+	plugin.settings.prefix = 'bettersync';
+	plugin.settings.knownRemotePaths = ['gone.md'];
+	plugin.settings.knownRemoteScope = 'test-bucket/bettersync';
+	plugin.app.vault.files.push(new TFile('same.md', hello));
+
+	const command = plugin.commands.find((entry) => entry.id === 'sync-now');
+	await command.callback();
+
+	const deleteRequests = requests.filter((request) => request.url.endsWith('b2_delete_file_version'));
+	assert.equal(deleteRequests.length, 1);
+	assert.deepEqual(JSON.parse(deleteRequests[0].body), { fileName: 'bettersync/gone.md', fileId: 'gone-file-id' });
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 1 deleted, 1 unchanged, 0 failed']);
+	assert.deepEqual(plugin.logs, [
+		'Reading remote file list',
+		'Remote file list: 3 files',
+		'Preparing upload',
+		'Uploading files',
+		'Deleting removed files from B2',
+		'Deleted from B2: gone.md',
+		'Upload complete: 0 uploaded, 1 deleted, 1 unchanged, 0 failed',
+	]);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.md']);
+	assert.equal(plugin.syncing, false);
+	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
+
+	setRequestHandler(null);
+});
+
+test('syncNow clears the index when the bucket or prefix changes', async () => {
+	notices.length = 0;
+	const helloHash = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d';
+	const hello = new TextEncoder().encode('hello').buffer;
+
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+							bucketId: 'bucket-id',
+							bucketName: 'test-bucket',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
+			return {
+				status: 200,
+				json: { files: [{ fileName: 'bettersync/same.md', fileId: 'same-file-id', contentSha1: helloHash, size: 5 }] },
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_get_upload_url') {
+			return {
+				status: 200,
+				json: { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' },
+			};
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
+	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+	plugin.settings.prefix = 'bettersync';
+	plugin.settings.knownRemotePaths = ['old.md'];
+	plugin.settings.knownRemoteScope = 'other-bucket/old-prefix';
+	plugin.app.vault.files.push(new TFile('same.md', hello));
+
+	const command = plugin.commands.find((entry) => entry.id === 'sync-now');
+	await command.callback();
+
+	assert.equal(requests.some((request) => request.url.endsWith('b2_delete_file_version')), false);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.md']);
+	assert.equal(plugin.settings.knownRemoteScope, 'test-bucket/bettersync');
 
 	setRequestHandler(null);
 });
@@ -194,9 +333,9 @@ test('downloadNow restores missing and changed files and skips unchanged ones', 
 				status: 200,
 				json: {
 					files: [
-						{ fileName: 'bettersync/same.md', contentSha1: helloHash, size: 5 },
-						{ fileName: 'bettersync/changed.md', contentSha1: worldHash, size: 5 },
-						{ fileName: 'bettersync/folder/new.md', contentSha1: worldHash, size: 5 },
+						{ fileName: 'bettersync/same.md', fileId: 'same-file-id', contentSha1: helloHash, size: 5 },
+						{ fileName: 'bettersync/changed.md', fileId: 'changed-file-id', contentSha1: worldHash, size: 5 },
+						{ fileName: 'bettersync/folder/new.md', fileId: 'new-file-id', contentSha1: worldHash, size: 5 },
 					],
 				},
 			};
@@ -272,6 +411,7 @@ test('downloadNow deletes only previously known files that disappeared from B2',
 				json: {
 					files: remoteNames.map((name) => ({
 						fileName: `bettersync/${name}`,
+						fileId: `file-id-${name}`,
 						contentSha1: helloHash,
 						size: 5,
 					})),
@@ -341,7 +481,7 @@ test('downloadNow clears the index when the bucket or prefix changes', async () 
 		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
 			return {
 				status: 200,
-				json: { files: [{ fileName: 'bettersync/same.md', contentSha1: helloHash, size: 5 }] },
+				json: { files: [{ fileName: 'bettersync/same.md', fileId: 'same-file-id', contentSha1: helloHash, size: 5 }] },
 			};
 		}
 		throw new Error(`Unexpected request: ${options.url}`);

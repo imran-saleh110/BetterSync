@@ -13,6 +13,7 @@ await build({
 
 const {
 	authorizeAccount,
+	deleteFile,
 	downloadFile,
 	findBucket,
 	getUploadUrl,
@@ -141,24 +142,23 @@ test('sha1Hex hashes bytes', async () => {
 	assert.equal(await sha1Hex(data), 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d');
 });
 
-test('listRemoteFiles follows pagination and returns hashes by file name', async () => {
+test('listRemoteFiles follows pagination and returns file details by name', async () => {
+	const first = { fileName: 'vault/a.md', fileId: 'id-a', contentSha1: 'aaa', size: 1 };
+	const second = { fileName: 'vault/b.md', fileId: 'id-b', contentSha1: 'bbb', size: 2 };
 	const { calls, request } = makeRequest([
 		{
 			status: 200,
-			json: {
-				files: [{ fileName: 'vault/a.md', contentSha1: 'aaa', size: 1 }],
-				nextFileName: 'vault/b.md',
-			},
+			json: { files: [first], nextFileName: 'vault/b.md' },
 		},
 		{
 			status: 200,
-			json: { files: [{ fileName: 'vault/b.md', contentSha1: 'bbb', size: 2 }] },
+			json: { files: [second] },
 		},
 	]);
 
 	const result = await listRemoteFiles(auth, 'bucket-id', 'vault/', request);
 
-	assert.deepEqual(result, new Map([['vault/a.md', 'aaa'], ['vault/b.md', 'bbb']]));
+	assert.deepEqual(result, new Map([['vault/a.md', first], ['vault/b.md', second]]));
 	assert.deepEqual(JSON.parse(calls[0].body), { bucketId: 'bucket-id', prefix: 'vault/' });
 	assert.deepEqual(JSON.parse(calls[1].body), {
 		bucketId: 'bucket-id',
@@ -183,6 +183,17 @@ test('downloadFile fetches bytes from the download URL', async () => {
 	assert.equal(result, data);
 	assert.equal(calls[0].url, 'https://download.example/file/notes/vault/note.md');
 	assert.equal(calls[0].headers.Authorization, 'auth-token');
+});
+
+test('deleteFile sends the file name and ID', async () => {
+	const { calls, request } = makeRequest([{ status: 200, json: { fileId: 'file-id' } }]);
+
+	await deleteFile(auth, 'vault/note.md', 'file-id', request);
+
+	assert.equal(calls[0].url, 'https://api.example/b2api/v3/b2_delete_file_version');
+	assert.equal(calls[0].method, 'POST');
+	assert.equal(calls[0].headers.Authorization, 'auth-token');
+	assert.deepEqual(JSON.parse(calls[0].body), { fileName: 'vault/note.md', fileId: 'file-id' });
 });
 
 test('uploadFile sends encoded file name, checksum and bytes', async () => {
