@@ -26,6 +26,8 @@ export const VIEW_TYPE_BETTERSYNC = 'bettersync-view';
 
 export interface BetterSyncSettings extends B2Credentials {
 	prefix: string;
+	knownRemotePaths: string[];
+	knownRemoteScope: string;
 }
 
 const DEFAULT_SETTINGS: BetterSyncSettings = {
@@ -33,7 +35,11 @@ const DEFAULT_SETTINGS: BetterSyncSettings = {
 	keyId: '',
 	applicationKey: '',
 	prefix: 'bettersync',
+	knownRemotePaths: [],
+	knownRemoteScope: '',
 };
+
+type TextFieldKey = 'bucket' | 'keyId' | 'applicationKey' | 'prefix';
 
 const b2Request: B2Request = (options) => new Promise((resolve, reject) => {
 	const body = options.body === undefined
@@ -116,7 +122,7 @@ class BetterSyncSettingTab extends PluginSettingTab {
 		const addField = (
 			name: string,
 			desc: string,
-			key: keyof BetterSyncSettings,
+			key: TextFieldKey,
 			password = false,
 		) => {
 			new Setting(containerEl)
@@ -258,7 +264,7 @@ export default class BetterSyncPlugin extends Plugin {
 		this.setSyncing(true);
 		try {
 			const result = await this.downloadFromB2();
-			const message = `Download complete: ${result.downloaded} downloaded, ${result.skipped} unchanged, ${result.failed} failed`;
+			const message = `Download complete: ${result.downloaded} downloaded, ${result.deleted} deleted, ${result.skipped} unchanged, ${result.failed} failed`;
 			this.log(message);
 			new Notice(`BetterSync: ${message}`);
 		} catch (error) {
@@ -271,7 +277,7 @@ export default class BetterSyncPlugin extends Plugin {
 		}
 	}
 
-	private async downloadFromB2(): Promise<{ downloaded: number; skipped: number; failed: number }> {
+	private async downloadFromB2(): Promise<{ downloaded: number; deleted: number; skipped: number; failed: number }> {
 		const auth = await authorizeAccount(this.settings, b2Request);
 		const bucket = await findBucket(auth, this.settings.bucket, b2Request);
 		if (!bucket) {
@@ -280,20 +286,30 @@ export default class BetterSyncPlugin extends Plugin {
 
 		const prefix = this.settings.prefix.replace(/^\/+|\/+$/g, '');
 		const remotePrefix = prefix ? `${prefix}/` : '';
+		const scope = `${this.settings.bucket}/${prefix}`;
+		if (this.settings.knownRemoteScope !== scope) {
+			this.settings.knownRemotePaths = [];
+			this.settings.knownRemoteScope = scope;
+		}
+		const previouslyKnown = new Set(this.settings.knownRemotePaths);
+
 		this.log('Reading remote file list');
 		const remoteFiles = await listRemoteFiles(auth, bucket.bucketId, remotePrefix, b2Request);
 		this.log(`Remote file list: ${remoteFiles.size} files`);
 		this.log('Downloading files');
 
 		const localFiles = new Map(this.app.vault.getFiles().map((file) => [file.path, file]));
+		const currentPaths = new Set<string>();
 		let downloaded = 0;
 		let skipped = 0;
+		let deleted = 0;
 		let failed = 0;
 
 		for (const [remoteName, remoteHash] of remoteFiles) {
 			if (!remoteName.startsWith(remotePrefix)) continue;
 			const localPath = remoteName.slice(remotePrefix.length);
 			if (!localPath || localPath.startsWith('.obsidian/') || localPath.split('/').includes('..')) continue;
+			currentPaths.add(localPath);
 			try {
 				const existing = localFiles.get(localPath);
 				if (existing) {
@@ -323,7 +339,26 @@ export default class BetterSyncPlugin extends Plugin {
 			}
 		}
 
-		return { downloaded, skipped, failed };
+		this.log('Deleting removed files');
+		for (const localPath of previouslyKnown) {
+			if (currentPaths.has(localPath)) continue;
+			const file = localFiles.get(localPath);
+			if (!file) continue;
+			try {
+				await this.app.vault.delete(file);
+				deleted++;
+				this.log(`Deleted: ${localPath}`);
+			} catch (error) {
+				failed++;
+				const detail = error instanceof Error ? error.message : String(error);
+				this.log(`Failed to delete: ${localPath} (${detail})`);
+			}
+		}
+
+		this.settings.knownRemotePaths = [...currentPaths];
+		await this.saveSettings();
+
+		return { downloaded, deleted, skipped, failed };
 	}
 
 	private async ensureParentFolder(path: string): Promise<void> {

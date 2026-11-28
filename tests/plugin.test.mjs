@@ -221,20 +221,147 @@ test('downloadNow restores missing and changed files and skips unchanged ones', 
 	await command.callback();
 
 	assert.equal(requests.length, 4);
-	assert.deepEqual(notices, ['BetterSync: Download complete: 2 downloaded, 1 unchanged, 0 failed']);
+	assert.deepEqual(notices, ['BetterSync: Download complete: 2 downloaded, 0 deleted, 1 unchanged, 0 failed']);
 	assert.deepEqual(plugin.logs, [
 		'Reading remote file list',
 		'Remote file list: 3 files',
 		'Downloading files',
 		'Downloaded: changed.md',
 		'Downloaded: folder/new.md',
-		'Download complete: 2 downloaded, 1 unchanged, 0 failed',
+		'Deleting removed files',
+		'Download complete: 2 downloaded, 0 deleted, 1 unchanged, 0 failed',
 	]);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.md', 'changed.md', 'folder/new.md']);
+	assert.equal(plugin.settings.knownRemoteScope, 'test-bucket/bettersync');
 	assert.equal(Buffer.from(plugin.app.vault.files.find((file) => file.path === 'changed.md').data).toString(), 'world');
 	assert.equal(Buffer.from(plugin.app.vault.files.find((file) => file.path === 'folder/new.md').data).toString(), 'world');
 	assert.deepEqual([...plugin.app.vault.folders], ['folder']);
 	assert.equal(plugin.syncing, false);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
+
+	setRequestHandler(null);
+});
+
+test('downloadNow deletes only previously known files that disappeared from B2', async () => {
+	notices.length = 0;
+	const helloHash = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d';
+	const hello = new TextEncoder().encode('hello').buffer;
+	let remoteNames = ['same.md', 'gone.md'];
+
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+							bucketId: 'bucket-id',
+							bucketName: 'test-bucket',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
+			return {
+				status: 200,
+				json: {
+					files: remoteNames.map((name) => ({
+						fileName: `bettersync/${name}`,
+						contentSha1: helloHash,
+						size: 5,
+					})),
+				},
+			};
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
+	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+	plugin.settings.prefix = 'bettersync';
+	plugin.settings.knownRemotePaths = [];
+	plugin.settings.knownRemoteScope = '';
+	plugin.app.vault.files.push(
+		new TFile('same.md', hello),
+		new TFile('gone.md', hello),
+		new TFile('unrelated.md', hello),
+	);
+
+	const command = plugin.commands.find((entry) => entry.id === 'download-now');
+	await command.callback();
+
+	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['same.md', 'gone.md', 'unrelated.md']);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.md', 'gone.md']);
+	assert.equal(plugin.settings.knownRemoteScope, 'test-bucket/bettersync');
+
+	remoteNames = ['same.md'];
+	notices.length = 0;
+	await command.callback();
+
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 1 deleted, 1 unchanged, 0 failed']);
+	assert.ok(plugin.logs.includes('Deleted: gone.md'));
+	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['same.md', 'unrelated.md']);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.md']);
+	assert.equal(plugin.syncing, false);
+	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
+
+	setRequestHandler(null);
+});
+
+test('downloadNow clears the index when the bucket or prefix changes', async () => {
+	notices.length = 0;
+	const helloHash = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d';
+	const hello = new TextEncoder().encode('hello').buffer;
+
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+							bucketId: 'bucket-id',
+							bucketName: 'test-bucket',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
+			return {
+				status: 200,
+				json: { files: [{ fileName: 'bettersync/same.md', contentSha1: helloHash, size: 5 }] },
+			};
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
+	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+	plugin.settings.prefix = 'bettersync';
+	plugin.settings.knownRemotePaths = ['old.md'];
+	plugin.settings.knownRemoteScope = 'other-bucket/old-prefix';
+	plugin.app.vault.files.push(new TFile('old.md', hello), new TFile('same.md', hello));
+
+	const command = plugin.commands.find((entry) => entry.id === 'download-now');
+	await command.callback();
+
+	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['old.md', 'same.md']);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.md']);
+	assert.equal(plugin.settings.knownRemoteScope, 'test-bucket/bettersync');
 
 	setRequestHandler(null);
 });
@@ -245,6 +372,8 @@ test('settings persist across plugin instances', async () => {
 	plugin.settings.keyId = 'test-key';
 	plugin.settings.applicationKey = 'secret';
 	plugin.settings.prefix = 'vault-1';
+	plugin.settings.knownRemotePaths = ['known.md'];
+	plugin.settings.knownRemoteScope = 'test-bucket/vault-1';
 	await plugin.saveSettings();
 
 	const restored = new BetterSyncPlugin(makeApp(), makeManifest());
@@ -254,6 +383,8 @@ test('settings persist across plugin instances', async () => {
 	assert.equal(restored.settings.keyId, 'test-key');
 	assert.equal(restored.settings.applicationKey, 'secret');
 	assert.equal(restored.settings.prefix, 'vault-1');
+	assert.deepEqual(restored.settings.knownRemotePaths, ['known.md']);
+	assert.equal(restored.settings.knownRemoteScope, 'test-bucket/vault-1');
 });
 
 test('settings tab exposes the four B2 fields', async () => {

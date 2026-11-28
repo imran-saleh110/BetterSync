@@ -175,6 +175,10 @@ export function makeApp() {
 			return file;
 		},
 		async modifyBinary(file, data) { file.data = data; },
+		async delete(file) {
+			const index = files.indexOf(file);
+			if (index !== -1) files.splice(index, 1);
+		},
 		async createFolder(path) {
 			folders.add(path);
 			return { path };
