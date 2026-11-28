@@ -43,14 +43,17 @@ https.request = (url, optionsOrCallback, maybeCallback) => {
 		response.statusCode = result.status;
 		callback(response);
 		queueMicrotask(() => {
-			response.emit('data', Buffer.from(JSON.stringify(result.json ?? {})));
+			const payload = result.arrayBuffer
+				? Buffer.from(result.arrayBuffer)
+				: Buffer.from(JSON.stringify(result.json ?? {}));
+			response.emit('data', payload);
 			response.emit('end');
 		});
 	};
 	return request;
 };
 
-const { BetterSyncPlugin, notices, makeApp, makeManifest, VIEW_TYPE_BETTERSYNC } =
+const { BetterSyncPlugin, notices, TFile, makeApp, makeManifest, VIEW_TYPE_BETTERSYNC } =
 	await import('./.build/plugin.js');
 
 const makePlugin = async () => {
@@ -62,10 +65,11 @@ const makePlugin = async () => {
 test('plugin registers ribbon, command, view and settings on load', async () => {
 	const plugin = await makePlugin();
 	assert.equal(plugin.ribbonIcons.length, 1);
-	assert.equal(plugin.commands.length, 3);
+	assert.equal(plugin.commands.length, 4);
 	assert.equal(plugin.commands[0].id, 'sync-now');
-	assert.equal(plugin.commands[1].id, 'show-sync-panel');
-	assert.equal(plugin.commands[2].id, 'test-b2-connection');
+	assert.equal(plugin.commands[1].id, 'download-now');
+	assert.equal(plugin.commands[2].id, 'show-sync-panel');
+	assert.equal(plugin.commands[3].id, 'test-b2-connection');
 	assert.equal(plugin.views[0].type, VIEW_TYPE_BETTERSYNC);
 	assert.equal(plugin.settingTabs.length, 1);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('aria-label'), 'BetterSync: idle');
@@ -156,6 +160,79 @@ test('syncNow uploads changed files and skips unchanged ones', async () => {
 		'Uploaded: new.md',
 		'Upload complete: 1 uploaded, 1 unchanged, 0 failed',
 	]);
+	assert.equal(plugin.syncing, false);
+	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
+
+	setRequestHandler(null);
+});
+
+test('downloadNow restores missing and changed files and skips unchanged ones', async () => {
+	notices.length = 0;
+	const helloHash = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d';
+	const worldHash = '7c211433f02071597741e6ff5a8ea34789abbf43';
+	const worldData = new TextEncoder().encode('world').buffer;
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+							bucketId: 'bucket-id',
+							bucketName: 'test-bucket',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
+			return {
+				status: 200,
+				json: {
+					files: [
+						{ fileName: 'bettersync/same.md', contentSha1: helloHash, size: 5 },
+						{ fileName: 'bettersync/changed.md', contentSha1: worldHash, size: 5 },
+						{ fileName: 'bettersync/folder/new.md', contentSha1: worldHash, size: 5 },
+					],
+				},
+			};
+		}
+		if (options.url.startsWith('https://download.example/file/test-bucket/bettersync/')) {
+			return { status: 200, json: {}, arrayBuffer: worldData };
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
+	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+	plugin.settings.prefix = 'bettersync';
+	plugin.app.vault.files.push(
+		new TFile('same.md', new TextEncoder().encode('hello').buffer),
+		new TFile('changed.md', new TextEncoder().encode('hello').buffer),
+	);
+
+	const command = plugin.commands.find((entry) => entry.id === 'download-now');
+	await command.callback();
+
+	assert.equal(requests.length, 4);
+	assert.deepEqual(notices, ['BetterSync: Download complete: 2 downloaded, 1 unchanged, 0 failed']);
+	assert.deepEqual(plugin.logs, [
+		'Reading remote file list',
+		'Remote file list: 3 files',
+		'Downloading files',
+		'Downloaded: changed.md',
+		'Downloaded: folder/new.md',
+		'Download complete: 2 downloaded, 1 unchanged, 0 failed',
+	]);
+	assert.equal(Buffer.from(plugin.app.vault.files.find((file) => file.path === 'changed.md').data).toString(), 'world');
+	assert.equal(Buffer.from(plugin.app.vault.files.find((file) => file.path === 'folder/new.md').data).toString(), 'world');
+	assert.deepEqual([...plugin.app.vault.folders], ['folder']);
 	assert.equal(plugin.syncing, false);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
 

@@ -5,6 +5,7 @@ import {
 	Plugin,
 	PluginSettingTab,
 	Setting,
+	TFile,
 	WorkspaceLeaf,
 } from 'obsidian';
 import https from 'https';
@@ -12,6 +13,7 @@ import {
 	authorizeAccount,
 	B2Credentials,
 	B2Request,
+	downloadFile,
 	findBucket,
 	getUploadUrl,
 	listRemoteFiles,
@@ -49,14 +51,15 @@ const b2Request: B2Request = (options) => new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
 		response.on('data', (chunk: Buffer) => chunks.push(chunk));
 		response.on('end', () => {
-			const text = Buffer.concat(chunks).toString('utf8');
+			const buffer = Buffer.concat(chunks);
+			const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
 			let json: unknown = {};
 			try {
-				json = JSON.parse(text);
+				json = JSON.parse(buffer.toString('utf8'));
 			} catch {
 				// Keep an empty object for a non-JSON response.
 			}
-			resolve({ status: response.statusCode ?? 0, json });
+			resolve({ status: response.statusCode ?? 0, json, arrayBuffer });
 		});
 	});
 	request.on('error', reject);
@@ -155,6 +158,11 @@ export default class BetterSyncPlugin extends Plugin {
 			callback: () => this.syncNow(),
 		});
 		this.addCommand({
+			id: 'download-now',
+			name: 'Download from B2',
+			callback: () => this.downloadNow(),
+		});
+		this.addCommand({
 			id: 'show-sync-panel',
 			name: 'Show sync panel',
 			callback: () => { void this.activateView(); },
@@ -243,6 +251,91 @@ export default class BetterSyncPlugin extends Plugin {
 		}
 
 		return { uploaded, skipped, failed };
+	}
+
+	async downloadNow(): Promise<void> {
+		if (this.syncing) return;
+		this.setSyncing(true);
+		try {
+			const result = await this.downloadFromB2();
+			const message = `Download complete: ${result.downloaded} downloaded, ${result.skipped} unchanged, ${result.failed} failed`;
+			this.log(message);
+			new Notice(`BetterSync: ${message}`);
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			const message = `Download failed: ${detail}`;
+			this.log(message);
+			new Notice(`BetterSync: ${message}`);
+		} finally {
+			this.setSyncing(false);
+		}
+	}
+
+	private async downloadFromB2(): Promise<{ downloaded: number; skipped: number; failed: number }> {
+		const auth = await authorizeAccount(this.settings, b2Request);
+		const bucket = await findBucket(auth, this.settings.bucket, b2Request);
+		if (!bucket) {
+			throw new Error(`Bucket "${this.settings.bucket}" was not found or is not accessible.`);
+		}
+
+		const prefix = this.settings.prefix.replace(/^\/+|\/+$/g, '');
+		const remotePrefix = prefix ? `${prefix}/` : '';
+		this.log('Reading remote file list');
+		const remoteFiles = await listRemoteFiles(auth, bucket.bucketId, remotePrefix, b2Request);
+		this.log(`Remote file list: ${remoteFiles.size} files`);
+		this.log('Downloading files');
+
+		const localFiles = new Map(this.app.vault.getFiles().map((file) => [file.path, file]));
+		let downloaded = 0;
+		let skipped = 0;
+		let failed = 0;
+
+		for (const [remoteName, remoteHash] of remoteFiles) {
+			if (!remoteName.startsWith(remotePrefix)) continue;
+			const localPath = remoteName.slice(remotePrefix.length);
+			if (!localPath || localPath.startsWith('.obsidian/') || localPath.split('/').includes('..')) continue;
+			try {
+				const existing = localFiles.get(localPath);
+				if (existing) {
+					const localHash = await sha1Hex(await this.app.vault.readBinary(existing));
+					if (localHash === remoteHash) {
+						skipped++;
+						continue;
+					}
+				}
+
+				const data = await downloadFile(auth, bucket.bucketName, remoteName, b2Request);
+				if (await sha1Hex(data) !== remoteHash) {
+					throw new Error('download checksum mismatch');
+				}
+				await this.ensureParentFolder(localPath);
+				if (existing instanceof TFile) {
+					await this.app.vault.modifyBinary(existing, data);
+				} else {
+					await this.app.vault.createBinary(localPath, data);
+				}
+				downloaded++;
+				this.log(`Downloaded: ${localPath}`);
+			} catch (error) {
+				failed++;
+				const detail = error instanceof Error ? error.message : String(error);
+				this.log(`Failed: ${localPath} (${detail})`);
+			}
+		}
+
+		return { downloaded, skipped, failed };
+	}
+
+	private async ensureParentFolder(path: string): Promise<void> {
+		const parts = path.split('/');
+		parts.pop();
+		let folder = '';
+		for (const part of parts) {
+			folder = folder ? `${folder}/${part}` : part;
+			if (!this.app.vault.getAbstractFileByPath(folder)) {
+				await this.app.vault.createFolder(folder);
+			}
+		}
 	}
 
 	async checkB2Connection(): Promise<void> {

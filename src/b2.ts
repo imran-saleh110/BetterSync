@@ -30,6 +30,7 @@ export interface B2RequestOptions {
 export interface B2Response {
 	status: number;
 	json: any;
+	arrayBuffer?: ArrayBuffer;
 }
 
 export type B2Request = (options: B2RequestOptions) => Promise<B2Response>;
@@ -187,6 +188,25 @@ export async function getUploadUrl(
 		'B2 get upload URL',
 	);
 	return data;
+}
+
+export async function downloadFile(
+	auth: B2Auth,
+	bucketName: string,
+	fileName: string,
+	request: B2Request,
+): Promise<ArrayBuffer> {
+	const encodedName = fileName.split('/').map(encodeURIComponent).join('/');
+	const response = await request({
+		url: `${auth.downloadUrl.replace(/\/+$/, '')}/file/${encodeURIComponent(bucketName)}/${encodedName}`,
+		method: 'GET',
+		headers: { Authorization: auth.authorizationToken },
+	});
+	assertOk(response, 'B2 download');
+	if (!response.arrayBuffer) {
+		throw new Error('B2 download returned no data.');
+	}
+	return response.arrayBuffer;
 }
 
 export async function uploadFile(

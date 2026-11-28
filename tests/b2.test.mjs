@@ -13,6 +13,7 @@ await build({
 
 const {
 	authorizeAccount,
+	downloadFile,
 	findBucket,
 	getUploadUrl,
 	listRemoteFiles,
@@ -171,6 +172,17 @@ test('getUploadUrl returns upload credentials', async () => {
 	const { request } = makeRequest([{ status: 200, json: upload }]);
 
 	assert.deepEqual(await getUploadUrl(auth, 'bucket-id', request), upload);
+});
+
+test('downloadFile fetches bytes from the download URL', async () => {
+	const data = new TextEncoder().encode('hello').buffer;
+	const { calls, request } = makeRequest([{ status: 200, json: {}, arrayBuffer: data }]);
+
+	const result = await downloadFile(auth, 'notes', 'vault/note.md', request);
+
+	assert.equal(result, data);
+	assert.equal(calls[0].url, 'https://download.example/file/notes/vault/note.md');
+	assert.equal(calls[0].headers.Authorization, 'auth-token');
 });
 
 test('uploadFile sends encoded file name, checksum and bytes', async () => {

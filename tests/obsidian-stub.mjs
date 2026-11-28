@@ -136,6 +136,13 @@ export class ItemView {
 	}
 }
 
+export class TFile {
+	constructor(path, data) {
+		this.path = path;
+		this.data = data;
+	}
+}
+
 export function makeApp() {
 	const leaf = {
 		setViewState: async (state) => {
@@ -152,10 +159,26 @@ export function makeApp() {
 		revealLeaf(revealed) { leaf.revealed = revealed === leaf; },
 	};
 	const files = [];
+	const folders = new Set();
 	const vault = {
 		files,
+		folders,
 		getFiles() { return files; },
+		getAbstractFileByPath(path) {
+			return files.find((file) => file.path === path)
+				?? (folders.has(path) ? { path } : null);
+		},
 		async readBinary(file) { return file.data; },
+		async createBinary(path, data) {
+			const file = new TFile(path, data);
+			files.push(file);
+			return file;
+		},
+		async modifyBinary(file, data) { file.data = data; },
+		async createFolder(path) {
+			folders.add(path);
+			return { path };
+		},
 	};
 	return { workspace, vault };
 }
