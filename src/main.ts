@@ -31,6 +31,7 @@ export interface BetterSyncSettings extends B2Credentials {
 	knownRemotePaths: string[];
 	knownRemoteScope: string;
 	fileIds: Record<string, string>;
+	syncedHashes: Record<string, string>;
 }
 
 const DEFAULT_SETTINGS: BetterSyncSettings = {
@@ -41,6 +42,7 @@ const DEFAULT_SETTINGS: BetterSyncSettings = {
 	knownRemotePaths: [],
 	knownRemoteScope: '',
 	fileIds: {},
+	syncedHashes: {},
 };
 
 type TextFieldKey = 'bucket' | 'keyId' | 'applicationKey' | 'prefix';
@@ -233,6 +235,7 @@ export default class BetterSyncPlugin extends Plugin {
 		if (this.settings.knownRemoteScope !== scope) {
 			this.settings.knownRemotePaths = [];
 			this.settings.fileIds = {};
+			this.settings.syncedHashes = {};
 			this.settings.knownRemoteScope = scope;
 		}
 		const previouslyKnown = new Set(this.settings.knownRemotePaths);
@@ -246,6 +249,7 @@ export default class BetterSyncPlugin extends Plugin {
 
 		const localFiles = new Map(this.app.vault.getFiles().map((file) => [file.path, file]));
 		const fileIds = { ...this.settings.fileIds };
+		const syncedHashes = { ...this.settings.syncedHashes };
 		const currentPaths = new Set<string>();
 		let uploaded = 0;
 		let skipped = 0;
@@ -285,11 +289,24 @@ export default class BetterSyncPlugin extends Plugin {
 				}
 
 				if (remoteFile?.contentSha1 === hash && (!remoteFile.id || remoteFile.id === id)) {
+					syncedHashes[id] = hash;
 					skipped++;
 					currentPaths.add(file.path);
 					continue;
 				}
+
+				const baseline = syncedHashes[id];
+				if (remoteFile && baseline && hash !== baseline && remoteFile.contentSha1 !== baseline) {
+					const remoteData = await downloadFile(auth, bucket.bucketName, remoteName, b2Request);
+					if (await sha1Hex(remoteData) !== remoteFile.contentSha1) {
+						throw new Error('remote conflict copy checksum mismatch');
+					}
+					const copyPath = await this.createConflictCopy(file.path, remoteData, 'B2');
+					this.log(`Conflict copy: ${copyPath}`);
+				}
+
 				await uploadFile(upload, remoteName, data, hash, b2Request, id);
+				syncedHashes[id] = hash;
 				uploaded++;
 				currentPaths.add(file.path);
 				this.log(`Uploaded: ${file.path}`);
@@ -309,17 +326,23 @@ export default class BetterSyncPlugin extends Plugin {
 				continue;
 			}
 			const oldId = fileIds[localPath];
+			const oldHash = oldId ? syncedHashes[oldId] : undefined;
 			delete fileIds[localPath];
+			if (oldId) delete syncedHashes[oldId];
 			const remoteFile = remoteFiles.get(remoteName);
 			if (!remoteFile) continue;
 			try {
 				await deleteFile(auth, remoteName, remoteFile.fileId, b2Request);
+				if (!oldId && remoteFile.id) delete syncedHashes[remoteFile.id];
 				deleted++;
 				this.log(`Deleted from B2: ${localPath}`);
 			} catch (error) {
 				failed++;
 				currentPaths.add(localPath);
-				if (oldId) fileIds[localPath] = oldId;
+				if (oldId) {
+					fileIds[localPath] = oldId;
+					if (oldHash) syncedHashes[oldId] = oldHash;
+				}
 				const detail = error instanceof Error ? error.message : String(error);
 				this.log(`Failed to delete from B2: ${localPath} (${detail})`);
 			}
@@ -327,6 +350,7 @@ export default class BetterSyncPlugin extends Plugin {
 
 		this.settings.knownRemotePaths = [...currentPaths];
 		this.settings.fileIds = fileIds;
+		this.settings.syncedHashes = syncedHashes;
 		await this.saveSettings();
 
 		return { uploaded, deleted, skipped, failed };
@@ -363,6 +387,7 @@ export default class BetterSyncPlugin extends Plugin {
 		if (this.settings.knownRemoteScope !== scope) {
 			this.settings.knownRemotePaths = [];
 			this.settings.fileIds = {};
+			this.settings.syncedHashes = {};
 			this.settings.knownRemoteScope = scope;
 		}
 		const previouslyKnown = new Set(this.settings.knownRemotePaths);
@@ -374,6 +399,7 @@ export default class BetterSyncPlugin extends Plugin {
 
 		const localFiles = new Map(this.app.vault.getFiles().map((file) => [file.path, file]));
 		const fileIds = { ...this.settings.fileIds };
+		const syncedHashes = { ...this.settings.syncedHashes };
 		const currentPaths = new Set<string>();
 		let downloaded = 0;
 		let skipped = 0;
@@ -401,6 +427,7 @@ export default class BetterSyncPlugin extends Plugin {
 							localFiles.set(localPath, oldFile);
 							delete fileIds[oldPath];
 							fileIds[localPath] = remoteFile.id;
+							syncedHashes[remoteFile.id] = remoteFile.contentSha1;
 							currentPaths.add(localPath);
 							skipped++;
 							this.log(`Renamed: ${oldPath} -> ${localPath}`);
@@ -418,14 +445,26 @@ export default class BetterSyncPlugin extends Plugin {
 			currentPaths.add(localPath);
 			try {
 				const file = localFiles.get(localPath);
+				let localData: ArrayBuffer | undefined;
+				let localHash: string | undefined;
 				if (file) {
-					const localHash = await sha1Hex(await this.app.vault.readBinary(file));
+					localData = await this.app.vault.readBinary(file);
+					localHash = await sha1Hex(localData);
 					if (localHash === remoteFile.contentSha1) {
-						if (remoteFile.id) fileIds[localPath] = remoteFile.id;
-						else fileIds[localPath] ??= randomUUID();
+						const id = remoteFile.id ?? fileIds[localPath] ?? randomUUID();
+						fileIds[localPath] = id;
+						syncedHashes[id] = remoteFile.contentSha1;
 						skipped++;
 						continue;
 					}
+				}
+
+				const id = remoteFile.id ?? fileIds[localPath] ?? randomUUID();
+				const baseline = syncedHashes[id];
+				if (file && localData && localHash && baseline
+					&& localHash !== baseline && remoteFile.contentSha1 !== baseline) {
+					const copyPath = await this.createConflictCopy(localPath, localData, 'local');
+					this.log(`Conflict copy: ${copyPath}`);
 				}
 
 				const data = await downloadFile(auth, bucket.bucketName, remoteName, b2Request);
@@ -438,8 +477,8 @@ export default class BetterSyncPlugin extends Plugin {
 				} else {
 					await this.app.vault.createBinary(localPath, data);
 				}
-				if (remoteFile.id) fileIds[localPath] = remoteFile.id;
-				else fileIds[localPath] ??= randomUUID();
+				fileIds[localPath] = id;
+				syncedHashes[id] = remoteFile.contentSha1;
 				downloaded++;
 				this.log(`Downloaded: ${localPath}`);
 			} catch (error) {
@@ -454,13 +493,17 @@ export default class BetterSyncPlugin extends Plugin {
 			if (currentPaths.has(localPath)) continue;
 			const file = localFiles.get(localPath);
 			if (!file) continue;
+			const id = fileIds[localPath];
+			const oldHash = id ? syncedHashes[id] : undefined;
 			try {
 				await this.app.vault.delete(file);
 				delete fileIds[localPath];
+				if (id) delete syncedHashes[id];
 				deleted++;
 				this.log(`Deleted: ${localPath}`);
 			} catch (error) {
 				failed++;
+				if (id && oldHash) syncedHashes[id] = oldHash;
 				const detail = error instanceof Error ? error.message : String(error);
 				this.log(`Failed to delete: ${localPath} (${detail})`);
 			}
@@ -468,9 +511,26 @@ export default class BetterSyncPlugin extends Plugin {
 
 		this.settings.knownRemotePaths = [...currentPaths];
 		this.settings.fileIds = fileIds;
+		this.settings.syncedHashes = syncedHashes;
 		await this.saveSettings();
 
 		return { downloaded, deleted, skipped, failed };
+	}
+
+	private async createConflictCopy(path: string, data: ArrayBuffer, source: 'B2' | 'local'): Promise<string> {
+		const dot = path.lastIndexOf('.');
+		const base = dot > 0 ? path.slice(0, dot) : path;
+		const extension = dot > 0 ? path.slice(dot) : '';
+		const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+		let copyPath = `${base} (conflict from ${source} ${stamp})${extension}`;
+		let counter = 2;
+		while (this.app.vault.getAbstractFileByPath(copyPath)) {
+			copyPath = `${base} (conflict from ${source} ${stamp} ${counter})${extension}`;
+			counter++;
+		}
+		await this.ensureParentFolder(copyPath);
+		await this.app.vault.createBinary(copyPath, data);
+		return copyPath;
 	}
 
 	private async ensureParentFolder(path: string): Promise<void> {
