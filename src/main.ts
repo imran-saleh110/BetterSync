@@ -106,10 +106,18 @@ interface HeadFile {
 	b?: string; // blob hash for binary pointers
 }
 
+interface HeadSource {
+	name: string;
+	token: string;
+	files?: Map<string, B2RemoteFile>;
+}
+
 interface RemoteHead {
 	token: string;
 	changed: boolean;
 	files?: Map<string, B2RemoteFile>;
+	sources: HeadSource[];
+	legacyOnly: boolean;
 }
 
 const remoteManifestSignature = (files: Map<string, B2RemoteFile>): string =>
@@ -150,6 +158,47 @@ const blobName = (remotePrefix: string, hash: string): string =>
 	`${remotePrefix}${BLOBS_DIR}${hash}`;
 
 const headName = (remotePrefix: string): string => `${remotePrefix}${HEAD_DIR}head.json`;
+const deviceHeadName = (remotePrefix: string, site: string): string =>
+	`${remotePrefix}${HEAD_DIR}${encodeURIComponent(site)}.json`;
+
+const combinedHeadToken = (sources: HeadSource[]): string => {
+	if (sources.length === 1) return sources[0].token;
+	const parts = sources
+		.map((source) => [source.name, source.token] as const)
+		.sort(([a], [b]) => a.localeCompare(b));
+	return `multi:${JSON.stringify(parts)}`;
+};
+
+const parseHeadData = (data: ArrayBuffer): { token: string; files?: Map<string, B2RemoteFile> } => {
+	let token = 'missing';
+	let files: Map<string, B2RemoteFile> | undefined;
+	try {
+		const parsed = JSON.parse(new TextDecoder().decode(data));
+		if (typeof parsed?.v === 'string') token = parsed.v;
+		if (parsed?.files && typeof parsed.files === 'object') {
+			const manifest = new Map<string, B2RemoteFile>();
+			for (const [name, entry] of Object.entries(parsed.files)) {
+				const file = entry as HeadFile;
+				if (!file || typeof file.f !== 'string' || typeof file.h !== 'string') {
+					manifest.clear();
+					break;
+				}
+				manifest.set(name, {
+					fileName: name,
+					fileId: file.f,
+					contentSha1: file.h,
+					size: 0,
+					...(file.i ? { id: file.i } : {}),
+					...(file.b ? { blobHash: file.b } : {}),
+				});
+			}
+			if (manifest.size) files = manifest;
+		}
+	} catch {
+		// An unreadable head counts as a change.
+	}
+	return { token, files };
+};
 
 const contentHash = (file?: B2RemoteFile): string | undefined =>
 	file?.blobHash ?? file?.contentSha1;
@@ -402,43 +451,38 @@ export default class BetterSyncPlugin extends Plugin {
 		bucket: B2Bucket,
 		remotePrefix: string,
 	): Promise<RemoteHead> {
-		let token: string | undefined;
-		let files: Map<string, B2RemoteFile> | undefined;
-		try {
-			const data = await downloadFile(auth, bucket.bucketName, headName(remotePrefix), b2Request);
+		const headFiles = await listRemoteFiles(
+			auth, bucket.bucketId, `${remotePrefix}${HEAD_DIR}`, b2Request,
+		);
+		const sources: HeadSource[] = [];
+		for (const name of headFiles.keys()) {
+			if (!name.startsWith(`${remotePrefix}${HEAD_DIR}`) || !name.endsWith('.json')) continue;
+			let parsed: { token: string; files?: Map<string, B2RemoteFile> } = { token: 'missing' };
 			try {
-				const parsed = JSON.parse(new TextDecoder().decode(data));
-				if (typeof parsed?.v === 'string') token = parsed.v;
-				if (parsed?.files && typeof parsed.files === 'object') {
-					const manifest = new Map<string, B2RemoteFile>();
-					for (const [name, entry] of Object.entries(parsed.files)) {
-						const file = entry as HeadFile;
-						if (!file || typeof file.f !== 'string' || typeof file.h !== 'string') {
-							manifest.clear();
-							break;
-						}
-						manifest.set(name, {
-							fileName: name,
-							fileId: file.f,
-							contentSha1: file.h,
-							size: 0,
-							...(file.i ? { id: file.i } : {}),
-							...(file.b ? { blobHash: file.b } : {}),
-						});
-					}
-					if (manifest.size) files = manifest;
-				}
+				const data = await downloadFile(auth, bucket.bucketName, name, b2Request);
+				parsed = parseHeadData(data);
 			} catch {
 				// An unreadable head counts as a change.
 			}
-		} catch {
-			// A missing head counts as a change.
+			sources.push({ name, token: parsed.token, files: parsed.files });
 		}
-		const effective = token ?? 'missing';
+		const legacy = headName(remotePrefix);
+		const deviceSources = sources.filter((source) => source.name !== legacy);
+		const active = deviceSources.length
+			? deviceSources
+			: sources.filter((source) => source.name === legacy);
+		const effective = combinedHeadToken(active);
+		const signatures = active.map((source) => remoteManifestSignature(source.files ?? new Map()));
+		const files = active.length && signatures.every((signature) => signature === signatures[0])
+			? active[0].files
+			: undefined;
+		const legacyOnly = active.length === 1 && active[0].name === legacy;
 		return {
 			token: effective,
-			changed: effective !== this.settings.headToken || !files,
+			changed: effective !== this.settings.headToken || !files || legacyOnly,
 			files,
+			sources: active,
+			legacyOnly,
 		};
 	}
 
@@ -464,13 +508,15 @@ export default class BetterSyncPlugin extends Plugin {
 	private async writeRemoteHead(
 		upload: B2UploadAuth,
 		remotePrefix: string,
+		site: string,
 		token: string,
 		files: Map<string, B2RemoteFile>,
-	): Promise<void> {
+		sources: HeadSource[],
+	): Promise<string> {
 		const manifest: Record<string, HeadFile> = {};
-		const head = headName(remotePrefix);
+		const ownName = deviceHeadName(remotePrefix, site);
 		for (const [name, file] of files) {
-			if (name === head || !file.fileId) continue;
+			if (name.startsWith(`${remotePrefix}${HEAD_DIR}`) || !file.fileId) continue;
 			manifest[name] = {
 				f: file.fileId,
 				h: file.contentSha1,
@@ -480,7 +526,12 @@ export default class BetterSyncPlugin extends Plugin {
 		}
 		const data = new TextEncoder().encode(JSON.stringify({ v: token, files: manifest })).buffer as ArrayBuffer;
 		const hash = await sha1Hex(data);
-		await uploadFile(upload, head, data, hash, b2Request);
+		await uploadFile(upload, ownName, data, hash, b2Request);
+		const nextSources: HeadSource[] = [
+			...sources.filter((source) => source.name !== ownName && source.name !== headName(remotePrefix)),
+			{ name: ownName, token, files },
+		];
+		return combinedHeadToken(nextSources);
 	}
 
 	private async hasLocalChanges(): Promise<boolean> {
@@ -791,11 +842,14 @@ export default class BetterSyncPlugin extends Plugin {
 			}
 		}
 		const manifestChanged = !head.files || remoteManifestSignature(remoteFiles) !== initialManifest;
-		if (failed === 0 && (head.token === 'missing' || uploaded > 0 || deleted > 0 || manifestChanged)) {
+		if (failed === 0 && (head.token === 'missing' || head.legacyOnly
+			|| uploaded > 0 || deleted > 0 || manifestChanged)) {
 			const token = randomUUID();
 			try {
-				await this.writeRemoteHead(upload, remotePrefix, token, remoteFiles);
-				this.settings.headToken = token;
+				const nextToken = await this.writeRemoteHead(
+					upload, remotePrefix, this.settings.opsSite, token, remoteFiles, head.sources,
+				);
+				this.settings.headToken = nextToken;
 			} catch (error) {
 				failed++;
 				const detail = error instanceof Error ? error.message : String(error);
@@ -1031,12 +1085,14 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings.crdtDocs = crdtDocs;
 		this.settings.crdtDocHashes = crdtDocHashes;
 		if (failed === 0) {
-			if (!head.files) {
-				const token = head.token === 'missing' ? randomUUID() : head.token;
+			if (!head.files || head.legacyOnly) {
+				const token = randomUUID();
 				try {
 					const upload = await getUploadUrl(auth, bucket.bucketId, b2Request);
-					await this.writeRemoteHead(upload, remotePrefix, token, remoteFiles);
-					this.settings.headToken = token;
+					const nextToken = await this.writeRemoteHead(
+						upload, remotePrefix, this.settings.opsSite, token, remoteFiles, head.sources,
+					);
+					this.settings.headToken = nextToken;
 				} catch (error) {
 					failed++;
 					const detail = error instanceof Error ? error.message : String(error);
