@@ -12,8 +12,12 @@ import { randomUUID } from 'crypto';
 import https from 'https';
 import {
 	authorizeAccount,
+	B2Auth,
+	B2Bucket,
 	B2Credentials,
+	B2RemoteFile,
 	B2Request,
+	B2UploadAuth,
 	deleteFile,
 	downloadFile,
 	findBucket,
@@ -23,6 +27,15 @@ import {
 	testB2Connection,
 	uploadFile,
 } from './b2';
+import {
+	applyLocalText,
+	createDoc,
+	CrdtDoc,
+	deserializeDoc,
+	mergeDocs,
+	renderText,
+	serializeDoc,
+} from './crdt';
 
 export const VIEW_TYPE_BETTERSYNC = 'bettersync-view';
 
@@ -32,6 +45,9 @@ export interface BetterSyncSettings extends B2Credentials {
 	knownRemoteScope: string;
 	fileIds: Record<string, string>;
 	syncedHashes: Record<string, string>;
+	crdtSite: string;
+	crdtDocs: Record<string, string>;
+	crdtDocHashes: Record<string, string>;
 }
 
 const DEFAULT_SETTINGS: BetterSyncSettings = {
@@ -43,7 +59,17 @@ const DEFAULT_SETTINGS: BetterSyncSettings = {
 	knownRemoteScope: '',
 	fileIds: {},
 	syncedHashes: {},
+	crdtSite: '',
+	crdtDocs: {},
+	crdtDocHashes: {},
 };
+
+const CRDT_DIR = '.bettersync-crdt/';
+
+const isTextNote = (path: string): boolean => path.toLowerCase().endsWith('.md');
+
+const crdtSidecarName = (remotePrefix: string, id: string): string =>
+	`${remotePrefix}${CRDT_DIR}${encodeURIComponent(id)}.json`;
 
 type TextFieldKey = 'bucket' | 'keyId' | 'applicationKey' | 'prefix';
 
@@ -236,6 +262,8 @@ export default class BetterSyncPlugin extends Plugin {
 			this.settings.knownRemotePaths = [];
 			this.settings.fileIds = {};
 			this.settings.syncedHashes = {};
+			this.settings.crdtDocs = {};
+			this.settings.crdtDocHashes = {};
 			this.settings.knownRemoteScope = scope;
 		}
 		const previouslyKnown = new Set(this.settings.knownRemotePaths);
@@ -250,6 +278,8 @@ export default class BetterSyncPlugin extends Plugin {
 		const localFiles = new Map(this.app.vault.getFiles().map((file) => [file.path, file]));
 		const fileIds = { ...this.settings.fileIds };
 		const syncedHashes = { ...this.settings.syncedHashes };
+		const crdtDocs = { ...this.settings.crdtDocs };
+		const crdtDocHashes = { ...this.settings.crdtDocHashes };
 		const currentPaths = new Set<string>();
 		let uploaded = 0;
 		let skipped = 0;
@@ -288,7 +318,11 @@ export default class BetterSyncPlugin extends Plugin {
 					}
 				}
 
-				if (remoteFile?.contentSha1 === hash && (!remoteFile.id || remoteFile.id === id)) {
+				const textNote = isTextNote(file.path);
+				const sidecarName = crdtSidecarName(remotePrefix, id);
+				const crdtReady = Boolean(crdtDocs[id] && remoteFiles.has(sidecarName));
+				if (remoteFile?.contentSha1 === hash && (!remoteFile.id || remoteFile.id === id)
+					&& (!textNote || crdtReady)) {
 					syncedHashes[id] = hash;
 					skipped++;
 					currentPaths.add(file.path);
@@ -296,7 +330,40 @@ export default class BetterSyncPlugin extends Plugin {
 				}
 
 				const baseline = syncedHashes[id];
-				if (remoteFile && baseline && hash !== baseline && remoteFile.contentSha1 !== baseline) {
+				const conflict = Boolean(remoteFile && baseline
+					&& hash !== baseline && remoteFile.contentSha1 !== baseline);
+				if (textNote && (crdtReady || !conflict)) {
+					const cr = await this.buildCrdtText(
+						auth, bucket, remoteFiles, remotePrefix, remoteName, id,
+						new TextDecoder().decode(data), false, crdtDocs, crdtDocHashes,
+					);
+					if (cr.text !== new TextDecoder().decode(data)) {
+						await this.app.vault.modifyBinary(file, cr.data);
+						this.log(`Merged: ${file.path}`);
+					}
+					let didUpload = false;
+					if (cr.hash !== cr.remoteHash) {
+						await uploadFile(upload, remoteName, cr.data, cr.hash, b2Request, id);
+						didUpload = true;
+					}
+					if (cr.sidecarHash !== cr.remoteSidecarHash) {
+						await uploadFile(upload, cr.sidecarName, cr.sidecarData, cr.sidecarHash, b2Request);
+						didUpload = true;
+					}
+					if (didUpload) {
+						uploaded++;
+						this.log(`Uploaded: ${file.path}`);
+					} else {
+						skipped++;
+					}
+					crdtDocs[id] = cr.sidecar;
+					crdtDocHashes[id] = cr.sidecarHash;
+					syncedHashes[id] = cr.hash;
+					currentPaths.add(file.path);
+					continue;
+				}
+
+				if (conflict && remoteFile) {
 					const remoteData = await downloadFile(auth, bucket.bucketName, remoteName, b2Request);
 					if (await sha1Hex(remoteData) !== remoteFile.contentSha1) {
 						throw new Error('remote conflict copy checksum mismatch');
@@ -327,13 +394,21 @@ export default class BetterSyncPlugin extends Plugin {
 			}
 			const oldId = fileIds[localPath];
 			const oldHash = oldId ? syncedHashes[oldId] : undefined;
+			const oldCrdt = oldId ? crdtDocs[oldId] : undefined;
+			const oldCrdtHash = oldId ? crdtDocHashes[oldId] : undefined;
 			delete fileIds[localPath];
-			if (oldId) delete syncedHashes[oldId];
+			if (oldId) {
+				delete syncedHashes[oldId];
+				delete crdtDocs[oldId];
+				delete crdtDocHashes[oldId];
+			}
 			const remoteFile = remoteFiles.get(remoteName);
 			if (!remoteFile) continue;
 			try {
 				await deleteFile(auth, remoteName, remoteFile.fileId, b2Request);
 				if (!oldId && remoteFile.id) delete syncedHashes[remoteFile.id];
+				const sidecar = oldId ? remoteFiles.get(crdtSidecarName(remotePrefix, oldId)) : undefined;
+				if (sidecar) await deleteFile(auth, sidecar.fileName, sidecar.fileId, b2Request);
 				deleted++;
 				this.log(`Deleted from B2: ${localPath}`);
 			} catch (error) {
@@ -342,6 +417,8 @@ export default class BetterSyncPlugin extends Plugin {
 				if (oldId) {
 					fileIds[localPath] = oldId;
 					if (oldHash) syncedHashes[oldId] = oldHash;
+					if (oldCrdt) crdtDocs[oldId] = oldCrdt;
+					if (oldCrdtHash) crdtDocHashes[oldId] = oldCrdtHash;
 				}
 				const detail = error instanceof Error ? error.message : String(error);
 				this.log(`Failed to delete from B2: ${localPath} (${detail})`);
@@ -351,6 +428,8 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings.knownRemotePaths = [...currentPaths];
 		this.settings.fileIds = fileIds;
 		this.settings.syncedHashes = syncedHashes;
+		this.settings.crdtDocs = crdtDocs;
+		this.settings.crdtDocHashes = crdtDocHashes;
 		await this.saveSettings();
 
 		return { uploaded, deleted, skipped, failed };
@@ -388,6 +467,8 @@ export default class BetterSyncPlugin extends Plugin {
 			this.settings.knownRemotePaths = [];
 			this.settings.fileIds = {};
 			this.settings.syncedHashes = {};
+			this.settings.crdtDocs = {};
+			this.settings.crdtDocHashes = {};
 			this.settings.knownRemoteScope = scope;
 		}
 		const previouslyKnown = new Set(this.settings.knownRemotePaths);
@@ -400,6 +481,8 @@ export default class BetterSyncPlugin extends Plugin {
 		const localFiles = new Map(this.app.vault.getFiles().map((file) => [file.path, file]));
 		const fileIds = { ...this.settings.fileIds };
 		const syncedHashes = { ...this.settings.syncedHashes };
+		const crdtDocs = { ...this.settings.crdtDocs };
+		const crdtDocHashes = { ...this.settings.crdtDocHashes };
 		const currentPaths = new Set<string>();
 		let downloaded = 0;
 		let skipped = 0;
@@ -409,7 +492,8 @@ export default class BetterSyncPlugin extends Plugin {
 		for (const [remoteName, remoteFile] of remoteFiles) {
 			if (!remoteName.startsWith(remotePrefix)) continue;
 			const localPath = remoteName.slice(remotePrefix.length);
-			if (!localPath || localPath.startsWith('.obsidian/') || localPath.split('/').includes('..')) continue;
+			if (!localPath || localPath.startsWith('.obsidian/') || localPath.startsWith(CRDT_DIR)
+				|| localPath.split('/').includes('..')) continue;
 
 			const existing = localFiles.get(localPath);
 			if (!existing && remoteFile.id) {
@@ -452,6 +536,13 @@ export default class BetterSyncPlugin extends Plugin {
 					localHash = await sha1Hex(localData);
 					if (localHash === remoteFile.contentSha1) {
 						const id = remoteFile.id ?? fileIds[localPath] ?? randomUUID();
+						const sidecarName = crdtSidecarName(remotePrefix, id);
+						const sidecar = remoteFiles.get(sidecarName);
+						if (isTextNote(localPath) && sidecar && !crdtDocs[id]) {
+							const data = await downloadFile(auth, bucket.bucketName, sidecarName, b2Request);
+							crdtDocs[id] = new TextDecoder().decode(data);
+							crdtDocHashes[id] = sidecar.contentSha1;
+						}
 						fileIds[localPath] = id;
 						syncedHashes[id] = remoteFile.contentSha1;
 						skipped++;
@@ -460,10 +551,35 @@ export default class BetterSyncPlugin extends Plugin {
 				}
 
 				const id = remoteFile.id ?? fileIds[localPath] ?? randomUUID();
+				const sidecarName = crdtSidecarName(remotePrefix, id);
+				const crdtReady = Boolean(crdtDocs[id] && remoteFiles.has(sidecarName));
+				const textNote = isTextNote(localPath);
 				const baseline = syncedHashes[id];
-				if (file && localData && localHash && baseline
-					&& localHash !== baseline && remoteFile.contentSha1 !== baseline) {
-					const copyPath = await this.createConflictCopy(localPath, localData, 'local');
+				const conflict = Boolean(file && localData && localHash && baseline
+					&& localHash !== baseline && remoteFile.contentSha1 !== baseline);
+
+				if (textNote && (crdtReady || !conflict)) {
+					const cr = await this.buildCrdtText(
+						auth, bucket, remoteFiles, remotePrefix, remoteName, id,
+						localData ? new TextDecoder().decode(localData) : undefined, true, crdtDocs, crdtDocHashes,
+					);
+					await this.ensureParentFolder(localPath);
+					if (file instanceof TFile) {
+						await this.app.vault.modifyBinary(file, cr.data);
+					} else {
+						await this.app.vault.createBinary(localPath, cr.data);
+					}
+					crdtDocs[id] = cr.sidecar;
+					crdtDocHashes[id] = cr.sidecarHash;
+					fileIds[localPath] = id;
+					syncedHashes[id] = cr.hash;
+					downloaded++;
+					this.log(`Downloaded: ${localPath}`);
+					continue;
+				}
+
+				if (conflict) {
+					const copyPath = await this.createConflictCopy(localPath, localData!, 'local');
 					this.log(`Conflict copy: ${copyPath}`);
 				}
 
@@ -495,15 +611,23 @@ export default class BetterSyncPlugin extends Plugin {
 			if (!file) continue;
 			const id = fileIds[localPath];
 			const oldHash = id ? syncedHashes[id] : undefined;
+			const oldCrdt = id ? crdtDocs[id] : undefined;
+			const oldCrdtHash = id ? crdtDocHashes[id] : undefined;
 			try {
 				await this.app.vault.delete(file);
 				delete fileIds[localPath];
-				if (id) delete syncedHashes[id];
+				if (id) {
+					delete syncedHashes[id];
+					delete crdtDocs[id];
+					delete crdtDocHashes[id];
+				}
 				deleted++;
 				this.log(`Deleted: ${localPath}`);
 			} catch (error) {
 				failed++;
 				if (id && oldHash) syncedHashes[id] = oldHash;
+				if (id && oldCrdt) crdtDocs[id] = oldCrdt;
+				if (id && oldCrdtHash) crdtDocHashes[id] = oldCrdtHash;
 				const detail = error instanceof Error ? error.message : String(error);
 				this.log(`Failed to delete: ${localPath} (${detail})`);
 			}
@@ -512,9 +636,82 @@ export default class BetterSyncPlugin extends Plugin {
 		this.settings.knownRemotePaths = [...currentPaths];
 		this.settings.fileIds = fileIds;
 		this.settings.syncedHashes = syncedHashes;
+		this.settings.crdtDocs = crdtDocs;
+		this.settings.crdtDocHashes = crdtDocHashes;
 		await this.saveSettings();
 
 		return { downloaded, deleted, skipped, failed };
+	}
+
+	private async buildCrdtText(
+		auth: B2Auth,
+		bucket: B2Bucket,
+		remoteFiles: Map<string, B2RemoteFile>,
+		remotePrefix: string,
+		remoteName: string,
+		id: string,
+		localText: string | undefined,
+		preferRemote: boolean,
+		crdtDocs: Record<string, string>,
+		crdtDocHashes: Record<string, string>,
+	): Promise<{
+		text: string;
+		data: ArrayBuffer;
+		hash: string;
+		sidecarName: string;
+		sidecar: string;
+		sidecarData: ArrayBuffer;
+		sidecarHash: string;
+		remoteHash?: string;
+		remoteSidecarHash?: string;
+	}> {
+		const sidecarName = crdtSidecarName(remotePrefix, id);
+		const remoteFile = remoteFiles.get(remoteName);
+		const remoteSidecar = remoteFiles.get(sidecarName);
+		const cached = crdtDocs[id];
+		let doc: CrdtDoc;
+		let applyLocal = false;
+		if (cached) {
+			doc = deserializeDoc(cached);
+			applyLocal = localText !== undefined;
+		} else if (remoteSidecar) {
+			const data = await downloadFile(auth, bucket.bucketName, sidecarName, b2Request);
+			doc = deserializeDoc(new TextDecoder().decode(data));
+			applyLocal = !preferRemote && localText !== undefined;
+		} else {
+			const text = preferRemote && remoteFile
+				? new TextDecoder().decode(await downloadFile(auth, bucket.bucketName, remoteName, b2Request))
+				: localText ?? '';
+			doc = createDoc(text, this.settings.crdtSite);
+		}
+		doc.site = this.settings.crdtSite;
+		if (applyLocal && localText !== undefined) applyLocalText(doc, localText);
+
+		if (cached && remoteSidecar && remoteSidecar.contentSha1 !== crdtDocHashes[id]) {
+			const data = await downloadFile(auth, bucket.bucketName, sidecarName, b2Request);
+			doc = mergeDocs(doc, deserializeDoc(new TextDecoder().decode(data)));
+			doc.site = this.settings.crdtSite;
+		}
+		if (preferRemote && cached && !remoteSidecar && remoteFile) {
+			const data = await downloadFile(auth, bucket.bucketName, remoteName, b2Request);
+			applyLocalText(doc, new TextDecoder().decode(data));
+		}
+
+		const text = renderText(doc);
+		const data = new TextEncoder().encode(text).buffer as ArrayBuffer;
+		const sidecar = serializeDoc(doc);
+		const sidecarData = new TextEncoder().encode(sidecar).buffer as ArrayBuffer;
+		return {
+			text,
+			data,
+			hash: await sha1Hex(data),
+			sidecarName,
+			sidecar,
+			sidecarData,
+			sidecarHash: await sha1Hex(sidecarData),
+			remoteHash: remoteFile?.contentSha1,
+			remoteSidecarHash: remoteSidecar?.contentSha1,
+		};
 	}
 
 	private async createConflictCopy(path: string, data: ArrayBuffer, source: 'B2' | 'local'): Promise<string> {
@@ -565,6 +762,10 @@ export default class BetterSyncPlugin extends Plugin {
 
 	async loadSettings(): Promise<void> {
 		this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
+		if (!this.settings.crdtSite) {
+			this.settings.crdtSite = randomUUID();
+			await this.saveSettings();
+		}
 	}
 
 	async saveSettings(): Promise<void> {
