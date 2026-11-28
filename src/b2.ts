@@ -139,6 +139,8 @@ export interface B2RemoteFile {
 	fileId: string;
 	contentSha1: string;
 	size: number;
+	id?: string;
+	fileInfo?: Record<string, string>;
 }
 
 export async function sha1Hex(data: ArrayBuffer): Promise<string> {
@@ -168,7 +170,11 @@ export async function listRemoteFiles(
 			'B2 list file names',
 		);
 		for (const file of data.files ?? []) {
-			if (file.fileId && file.contentSha1) remote.set(file.fileName, file);
+			if (!file.fileId || !file.contentSha1) continue;
+			const id = typeof file.fileInfo?.['bettersync-id'] === 'string'
+				? file.fileInfo['bettersync-id']
+				: undefined;
+			remote.set(file.fileName, id ? { ...file, id } : file);
 		}
 		startFileName = data.nextFileName;
 	} while (startFileName);
@@ -231,6 +237,7 @@ export async function uploadFile(
 	data: ArrayBuffer,
 	sha1: string,
 	request: B2Request,
+	id?: string,
 ): Promise<void> {
 	const response = await request({
 		url: upload.uploadUrl,
@@ -240,6 +247,7 @@ export async function uploadFile(
 			'Content-Type': 'b2/x-auto',
 			'X-Bz-File-Name': encodeURIComponent(fileName),
 			'X-Bz-Content-Sha1': sha1,
+			...(id ? { 'X-Bz-Info-betterSync-Id': id } : {}),
 		},
 		contentType: 'b2/x-auto',
 		body: data,

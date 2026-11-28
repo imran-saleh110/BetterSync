@@ -142,8 +142,14 @@ test('sha1Hex hashes bytes', async () => {
 	assert.equal(await sha1Hex(data), 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d');
 });
 
-test('listRemoteFiles follows pagination and returns file details by name', async () => {
-	const first = { fileName: 'vault/a.md', fileId: 'id-a', contentSha1: 'aaa', size: 1 };
+test('listRemoteFiles follows pagination and reads stable IDs from file info', async () => {
+	const first = {
+		fileName: 'vault/a.md',
+		fileId: 'id-a',
+		contentSha1: 'aaa',
+		size: 1,
+		fileInfo: { 'bettersync-id': 'stable-a' },
+	};
 	const second = { fileName: 'vault/b.md', fileId: 'id-b', contentSha1: 'bbb', size: 2 };
 	const { calls, request } = makeRequest([
 		{
@@ -158,7 +164,10 @@ test('listRemoteFiles follows pagination and returns file details by name', asyn
 
 	const result = await listRemoteFiles(auth, 'bucket-id', 'vault/', request);
 
-	assert.deepEqual(result, new Map([['vault/a.md', first], ['vault/b.md', second]]));
+	assert.deepEqual(result, new Map([
+		['vault/a.md', { ...first, id: 'stable-a' }],
+		['vault/b.md', second],
+	]));
 	assert.deepEqual(JSON.parse(calls[0].body), { bucketId: 'bucket-id', prefix: 'vault/' });
 	assert.deepEqual(JSON.parse(calls[1].body), {
 		bucketId: 'bucket-id',
@@ -196,17 +205,28 @@ test('deleteFile sends the file name and ID', async () => {
 	assert.deepEqual(JSON.parse(calls[0].body), { fileName: 'vault/note.md', fileId: 'file-id' });
 });
 
-test('uploadFile sends encoded file name, checksum and bytes', async () => {
+test('uploadFile sends encoded file name, checksum, bytes and stable ID', async () => {
 	const upload = { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' };
 	const data = new TextEncoder().encode('hello').buffer;
 	const { calls, request } = makeRequest([{ status: 200, json: { fileId: 'file-id' } }]);
 
-	await uploadFile(upload, 'vault/নোট.md', data, 'checksum', request);
+	await uploadFile(upload, 'vault/নোট.md', data, 'checksum', request, 'stable-id');
 
 	assert.equal(calls[0].url, 'https://upload.example');
 	assert.equal(calls[0].headers['X-Bz-File-Name'], encodeURIComponent('vault/নোট.md'));
 	assert.equal(calls[0].headers['X-Bz-Content-Sha1'], 'checksum');
+	assert.equal(calls[0].headers['X-Bz-Info-betterSync-Id'], 'stable-id');
 	assert.equal(calls[0].headers.Authorization, 'upload-token');
 	assert.equal(calls[0].body, data);
 	assert.equal(calls[0].contentType, 'b2/x-auto');
+});
+
+test('uploadFile omits stable ID metadata when none is provided', async () => {
+	const upload = { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' };
+	const data = new TextEncoder().encode('hello').buffer;
+	const { calls, request } = makeRequest([{ status: 200, json: { fileId: 'file-id' } }]);
+
+	await uploadFile(upload, 'vault/note.md', data, 'checksum', request);
+
+	assert.equal(calls[0].headers['X-Bz-Info-betterSync-Id'], undefined);
 });

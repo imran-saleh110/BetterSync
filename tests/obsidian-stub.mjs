@@ -175,6 +175,12 @@ export function makeApp() {
 			return file;
 		},
 		async modifyBinary(file, data) { file.data = data; },
+		async rename(file, newPath) {
+			const index = files.indexOf(file);
+			if (index === -1) throw new Error('File not found');
+			file.path = newPath;
+			return file;
+		},
 		async delete(file) {
 			const index = files.indexOf(file);
 			if (index !== -1) files.splice(index, 1);

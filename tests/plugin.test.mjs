@@ -151,6 +151,7 @@ test('syncNow uploads changed files and skips unchanged ones', async () => {
 	assert.ok(requests.every((request) => request.headers.Authorization));
 	assert.equal(uploadRequest.headers['X-Bz-File-Name'], 'bettersync%2Fnew.md');
 	assert.equal(uploadRequest.headers['X-Bz-Content-Sha1'], worldHash);
+	assert.match(uploadRequest.headers['X-Bz-Info-betterSync-Id'], /^[0-9a-f-]{36}$/);
 	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 1 unchanged, 0 failed']);
 	assert.deepEqual(plugin.logs, [
 		'Reading remote file list',
@@ -163,8 +164,80 @@ test('syncNow uploads changed files and skips unchanged ones', async () => {
 	]);
 	assert.deepEqual(plugin.settings.knownRemotePaths, ['note.md', 'new.md']);
 	assert.equal(plugin.settings.knownRemoteScope, 'test-bucket/bettersync');
+	assert.deepEqual(Object.keys(plugin.settings.fileIds).sort(), ['new.md', 'note.md']);
+	assert.equal(plugin.settings.fileIds['new.md'], uploadRequest.headers['X-Bz-Info-betterSync-Id']);
 	assert.equal(plugin.syncing, false);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
+
+	setRequestHandler(null);
+});
+
+test('syncNow preserves the stable ID when a local file is renamed', async () => {
+	notices.length = 0;
+	const helloHash = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d';
+	const hello = new TextEncoder().encode('hello').buffer;
+
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+							bucketId: 'bucket-id',
+							bucketName: 'test-bucket',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
+			return {
+				status: 200,
+				json: {
+					files: [{ fileName: 'bettersync/old.md', fileId: 'old-file-id', contentSha1: helloHash, size: 5 }],
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_get_upload_url') {
+			return {
+				status: 200,
+				json: { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' },
+			};
+		}
+		if (options.url === 'https://upload.example') {
+			return { status: 200, json: { fileId: 'new-file-id' } };
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_delete_file_version') {
+			return { status: 200, json: { fileId: 'old-file-id' } };
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
+	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+	plugin.settings.prefix = 'bettersync';
+	plugin.settings.knownRemotePaths = ['old.md'];
+	plugin.settings.knownRemoteScope = 'test-bucket/bettersync';
+	plugin.settings.fileIds = { 'old.md': 'stable-id' };
+	plugin.app.vault.files.push(new TFile('new.md', hello));
+
+	await plugin.commands.find((entry) => entry.id === 'sync-now').callback();
+
+	const uploadRequest = requests.find((request) => request.url === 'https://upload.example');
+	const deleteRequest = requests.find((request) => request.url.endsWith('b2_delete_file_version'));
+	assert.equal(uploadRequest.headers['X-Bz-Info-betterSync-Id'], 'stable-id');
+	assert.deepEqual(JSON.parse(deleteRequest.body), { fileName: 'bettersync/old.md', fileId: 'old-file-id' });
+	assert.ok(plugin.logs.includes('Renamed: old.md -> new.md'));
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 1 deleted, 0 unchanged, 0 failed']);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['new.md']);
+	assert.deepEqual(plugin.settings.fileIds, { 'new.md': 'stable-id' });
 
 	setRequestHandler(null);
 });
@@ -293,6 +366,7 @@ test('syncNow clears the index when the bucket or prefix changes', async () => {
 	plugin.settings.prefix = 'bettersync';
 	plugin.settings.knownRemotePaths = ['old.md'];
 	plugin.settings.knownRemoteScope = 'other-bucket/old-prefix';
+	plugin.settings.fileIds = { 'old.md': 'stale-id' };
 	plugin.app.vault.files.push(new TFile('same.md', hello));
 
 	const command = plugin.commands.find((entry) => entry.id === 'sync-now');
@@ -301,6 +375,8 @@ test('syncNow clears the index when the bucket or prefix changes', async () => {
 	assert.equal(requests.some((request) => request.url.endsWith('b2_delete_file_version')), false);
 	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.md']);
 	assert.equal(plugin.settings.knownRemoteScope, 'test-bucket/bettersync');
+	assert.equal(plugin.settings.fileIds['old.md'], undefined);
+	assert.ok(plugin.settings.fileIds['same.md']);
 
 	setRequestHandler(null);
 });
@@ -377,6 +453,69 @@ test('downloadNow restores missing and changed files and skips unchanged ones', 
 	assert.deepEqual([...plugin.app.vault.folders], ['folder']);
 	assert.equal(plugin.syncing, false);
 	assert.equal(plugin.ribbonIcons[0].el.getAttribute('data-sync-state'), 'idle');
+
+	setRequestHandler(null);
+});
+
+test('downloadNow renames a local file when B2 reports its stable ID at a new path', async () => {
+	notices.length = 0;
+	const helloHash = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d';
+	const hello = new TextEncoder().encode('hello').buffer;
+
+	setRequestHandler(async (options) => {
+		if (options.url === 'https://api.backblazeb2.com/b2api/v3/b2_authorize_account') {
+			return {
+				status: 200,
+				json: {
+					accountId: 'account-id',
+					authorizationToken: 'auth-token',
+					apiInfo: {
+						storageApi: {
+							apiUrl: 'https://api.example',
+							downloadUrl: 'https://download.example',
+							bucketId: 'bucket-id',
+							bucketName: 'test-bucket',
+						},
+					},
+				},
+			};
+		}
+		if (options.url === 'https://api.example/b2api/v3/b2_list_file_names') {
+			return {
+				status: 200,
+				json: {
+					files: [{
+						fileName: 'bettersync/new.md',
+						fileId: 'new-file-id',
+						contentSha1: helloHash,
+						size: 5,
+						fileInfo: { 'bettersync-id': 'stable-id' },
+					}],
+				},
+			};
+		}
+		throw new Error(`Unexpected request: ${options.url}`);
+	});
+
+	const plugin = await makePlugin();
+	plugin.settings.bucket = 'test-bucket';
+	plugin.settings.keyId = 'key-id';
+	plugin.settings.applicationKey = 'application-key';
+	plugin.settings.prefix = 'bettersync';
+	plugin.settings.knownRemotePaths = ['old.md'];
+	plugin.settings.knownRemoteScope = 'test-bucket/bettersync';
+	plugin.settings.fileIds = { 'old.md': 'stable-id' };
+	plugin.app.vault.files.push(new TFile('old.md', hello));
+
+	await plugin.commands.find((entry) => entry.id === 'download-now').callback();
+
+	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['new.md']);
+	assert.equal(Buffer.from(plugin.app.vault.files[0].data).toString(), 'hello');
+	assert.equal(requests.some((request) => request.url.startsWith('https://download.example')), false);
+	assert.ok(plugin.logs.includes('Renamed: old.md -> new.md'));
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 1 unchanged, 0 failed']);
+	assert.deepEqual(plugin.settings.knownRemotePaths, ['new.md']);
+	assert.deepEqual(plugin.settings.fileIds, { 'new.md': 'stable-id' });
 
 	setRequestHandler(null);
 });
@@ -494,6 +633,7 @@ test('downloadNow clears the index when the bucket or prefix changes', async () 
 	plugin.settings.prefix = 'bettersync';
 	plugin.settings.knownRemotePaths = ['old.md'];
 	plugin.settings.knownRemoteScope = 'other-bucket/old-prefix';
+	plugin.settings.fileIds = { 'old.md': 'stale-id' };
 	plugin.app.vault.files.push(new TFile('old.md', hello), new TFile('same.md', hello));
 
 	const command = plugin.commands.find((entry) => entry.id === 'download-now');
@@ -502,6 +642,8 @@ test('downloadNow clears the index when the bucket or prefix changes', async () 
 	assert.deepEqual([...plugin.app.vault.files].map((file) => file.path), ['old.md', 'same.md']);
 	assert.deepEqual(plugin.settings.knownRemotePaths, ['same.md']);
 	assert.equal(plugin.settings.knownRemoteScope, 'test-bucket/bettersync');
+	assert.equal(plugin.settings.fileIds['old.md'], undefined);
+	assert.ok(plugin.settings.fileIds['same.md']);
 
 	setRequestHandler(null);
 });
@@ -514,6 +656,7 @@ test('settings persist across plugin instances', async () => {
 	plugin.settings.prefix = 'vault-1';
 	plugin.settings.knownRemotePaths = ['known.md'];
 	plugin.settings.knownRemoteScope = 'test-bucket/vault-1';
+	plugin.settings.fileIds = { 'known.md': 'stable-id' };
 	await plugin.saveSettings();
 
 	const restored = new BetterSyncPlugin(makeApp(), makeManifest());
@@ -525,6 +668,7 @@ test('settings persist across plugin instances', async () => {
 	assert.equal(restored.settings.prefix, 'vault-1');
 	assert.deepEqual(restored.settings.knownRemotePaths, ['known.md']);
 	assert.equal(restored.settings.knownRemoteScope, 'test-bucket/vault-1');
+	assert.deepEqual(restored.settings.fileIds, { 'known.md': 'stable-id' });
 });
 
 test('settings tab exposes the four B2 fields', async () => {
