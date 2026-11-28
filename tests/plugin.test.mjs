@@ -33,12 +33,14 @@ https.request = (url, optionsOrCallback, maybeCallback) => {
 	request.write = (chunk) => bodyChunks.push(chunk);
 	request.end = async () => {
 		if (!requestHandler) throw new Error('No request handler configured');
-		const body = Buffer.concat(bodyChunks).toString();
+		const buffer = Buffer.concat(bodyChunks);
+		const body = buffer.toString();
 		requests.push({
 			url: target,
 			method: options.method ?? 'GET',
 			headers: options.headers ?? {},
 			body,
+			buffer,
 		});
 		const result = await requestHandler(requests.at(-1));
 		const response = new EventEmitter();
@@ -78,8 +80,10 @@ const makePlugin = async (id = 'bettersync') => {
 
 const text = (value) => new TextEncoder().encode(value).buffer;
 const readText = (buffer) => new TextDecoder().decode(buffer);
+const readBytes = (buffer) => Buffer.from(buffer);
+const hashBytes = (buffer) => createHash('sha1').update(readBytes(buffer)).digest('hex');
 const toArrayBuffer = (value) => {
-	const bytes = Buffer.from(value, 'utf8');
+	const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value);
 	return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 };
 
@@ -87,11 +91,12 @@ const toArrayBuffer = (value) => {
 const makeMemoryB2 = (initial = []) => {
 	const files = new Map();
 	let nextFileId = 1;
-	for (const [name, content, id] of initial) {
+	for (const [name, content, id, blobHash] of initial) {
 		files.set(name, {
 			data: toArrayBuffer(content),
 			fileId: `file-${nextFileId++}`,
 			...(id ? { id } : {}),
+			...(blobHash ? { blobHash } : {}),
 		});
 	}
 	const authJson = {
@@ -118,9 +123,14 @@ const makeMemoryB2 = (initial = []) => {
 				return {
 					fileName: name,
 					fileId: entry.fileId,
-					contentSha1: hashOf(readText(entry.data)),
+					contentSha1: hashBytes(entry.data),
 					size: entry.data.byteLength,
-					...(entry.id ? { fileInfo: { 'bettersync-id': entry.id } } : {}),
+					...((entry.id || entry.blobHash) ? {
+						fileInfo: {
+							...(entry.id ? { 'bettersync-id': entry.id } : {}),
+							...(entry.blobHash ? { 'bettersync-blob': entry.blobHash } : {}),
+						},
+					} : {}),
 				};
 			}));
 			return { status: 200, json: { files: listed } };
@@ -134,10 +144,13 @@ const makeMemoryB2 = (initial = []) => {
 		if (options.url === 'https://upload.example') {
 			const name = options.headers['X-Bz-File-Name'].split('/').map(decodeURIComponent).join('/');
 			files.set(name, {
-				data: toArrayBuffer(options.body),
+				data: toArrayBuffer(options.buffer ?? options.body),
 				fileId: `file-${nextFileId++}`,
 				...(options.headers['X-Bz-Info-betterSync-Id']
 					? { id: options.headers['X-Bz-Info-betterSync-Id'] }
+					: {}),
+				...(options.headers['X-Bz-Info-betterSync-Blob']
+					? { blobHash: options.headers['X-Bz-Info-betterSync-Blob'] }
 					: {}),
 			});
 			return { status: 200, json: { fileId: 'file-id' } };
@@ -1226,6 +1239,189 @@ test('downloadNow ignores a delete operation while the file still exists on B2',
 	assert.equal(plugin.app.vault.files.some((file) => file.path === 'note.txt'), true);
 	assert.equal(plugin.app.vault.files.some((file) => file.path.includes('conflict')), false);
 	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 1 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('syncNow stores binary files as blobs and reuses them across paths', async () => {
+	notices.length = 0;
+	const bytes = new Uint8Array([0, 1, 2, 3, 255]).buffer;
+	const hash = hashBytes(bytes);
+	const pointer = JSON.stringify({ b: hash });
+	const blobName = `bettersync/.bettersync-blobs/${hash}`;
+	const b2 = makeMemoryB2();
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('blobs-upload');
+	configurePlugin(plugin);
+	plugin.app.vault.files.push(
+		new TFile('a.png', bytes),
+		new TFile('b.png', bytes),
+	);
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 2 uploaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(b2.files.has(blobName), true);
+	assert.equal(readBytes(b2.files.get(blobName).data).equals(Buffer.from(bytes)), true);
+	for (const path of ['a.png', 'b.png']) {
+		const entry = b2.files.get(`bettersync/${path}`);
+		assert.equal(readText(entry.data), pointer);
+		assert.equal(entry.blobHash, hash);
+		assert.ok(entry.id);
+	}
+	const blobUploads = requests.filter((request) => request.url === 'https://upload.example'
+		&& request.headers['X-Bz-File-Name'] === encodeURIComponent(blobName));
+	assert.equal(blobUploads.length, 1);
+	const pointerUploads = requests.filter((request) => request.url === 'https://upload.example'
+		&& request.headers['X-Bz-Info-betterSync-Blob'] === hash);
+	assert.equal(pointerUploads.length, 2);
+	assert.equal(pointerUploads[0].headers['X-Bz-Info-betterSync-Id'], plugin.settings.fileIds['a.png']);
+
+	notices.length = 0;
+	await plugin.commands[0].callback();
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 0 deleted, 2 unchanged, 0 failed']);
+	assert.equal([...b2.files.keys()].filter((name) => name.startsWith('bettersync/.bettersync-blobs/')).length, 1);
+
+	setRequestHandler(null);
+});
+
+test('syncNow migrates an inline binary file to a blob pointer', async () => {
+	notices.length = 0;
+	const bytes = new Uint8Array([7, 8, 9]).buffer;
+	const hash = hashBytes(bytes);
+	const b2 = makeMemoryB2([['bettersync/old.png', bytes, 'stable-id']]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('blobs-migrate');
+	configurePlugin(plugin);
+	plugin.settings.knownRemotePaths = ['old.png'];
+	plugin.settings.fileIds = { 'old.png': 'stable-id' };
+	plugin.settings.syncedHashes = { 'stable-id': hash };
+	plugin.app.vault.files.push(new TFile('old.png', bytes));
+
+	await plugin.commands[0].callback();
+
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
+	const pointer = b2.files.get('bettersync/old.png');
+	assert.equal(readText(pointer.data), JSON.stringify({ b: hash }));
+	assert.equal(pointer.blobHash, hash);
+	assert.equal(b2.files.has(`bettersync/.bettersync-blobs/${hash}`), true);
+
+	setRequestHandler(null);
+});
+
+test('syncNow retires an old blob when a binary file changes', async () => {
+	notices.length = 0;
+	const oldBytes = new Uint8Array([1, 1, 1]).buffer;
+	const newBytes = new Uint8Array([2, 2, 2]).buffer;
+	const oldHash = hashBytes(oldBytes);
+	const newHash = hashBytes(newBytes);
+	const b2 = makeMemoryB2([
+		['bettersync/one.png', JSON.stringify({ b: oldHash }), 'id-one', oldHash],
+		[`bettersync/.bettersync-blobs/${oldHash}`, oldBytes],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('blobs-change');
+	configurePlugin(plugin);
+	plugin.settings.knownRemotePaths = ['one.png'];
+	plugin.settings.fileIds = { 'one.png': 'id-one' };
+	plugin.settings.syncedHashes = { 'id-one': oldHash };
+	const file = new TFile('one.png', oldBytes);
+	plugin.app.vault.files.push(file);
+	file.data = newBytes;
+
+	await plugin.commands[0].callback();
+
+	assert.equal(b2.files.get('bettersync/one.png').blobHash, newHash);
+	assert.equal(b2.files.has(`bettersync/.bettersync-blobs/${oldHash}`), false);
+	assert.equal(b2.files.has(`bettersync/.bettersync-blobs/${newHash}`), true);
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 1 uploaded, 0 deleted, 0 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('downloadNow restores binary content from a blob pointer and skips it when unchanged', async () => {
+	notices.length = 0;
+	const bytes = new Uint8Array([9, 8, 7, 0, 255]).buffer;
+	const hash = hashBytes(bytes);
+	const b2 = makeMemoryB2([
+		['bettersync/image.png', JSON.stringify({ b: hash }), 'stable-image', hash],
+		[`bettersync/.bettersync-blobs/${hash}`, bytes],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('blobs-download');
+	configurePlugin(plugin);
+
+	await plugin.commands[1].callback();
+
+	const file = plugin.app.vault.files.find((entry) => entry.path === 'image.png');
+	assert.ok(file);
+	assert.equal(readBytes(file.data).equals(Buffer.from(bytes)), true);
+	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
+	assert.equal(plugin.settings.syncedHashes['stable-image'], hash);
+	const blobDownloads = requests.filter((request) => request.url.includes(`.bettersync-blobs/${hash}`));
+	assert.equal(blobDownloads.length, 1);
+
+	notices.length = 0;
+	await plugin.commands[1].callback();
+	assert.deepEqual(notices, ['BetterSync: Download complete: 0 downloaded, 0 deleted, 1 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('syncNow removes a blob only after its last pointer is deleted', async () => {
+	notices.length = 0;
+	const bytes = new Uint8Array([4, 5, 6]).buffer;
+	const hash = hashBytes(bytes);
+	const pointer = JSON.stringify({ b: hash });
+	const blobName = `bettersync/.bettersync-blobs/${hash}`;
+	const b2 = makeMemoryB2([
+		['bettersync/a.png', pointer, 'id-a', hash],
+		['bettersync/b.png', pointer, 'id-b', hash],
+		[blobName, bytes],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('blobs-delete');
+	configurePlugin(plugin);
+	plugin.settings.knownRemotePaths = ['a.png', 'b.png'];
+	plugin.settings.fileIds = { 'a.png': 'id-a', 'b.png': 'id-b' };
+	plugin.settings.syncedHashes = { 'id-a': hash, 'id-b': hash };
+
+	await plugin.commands[0].callback();
+
+	assert.equal(b2.files.has('bettersync/a.png'), false);
+	assert.equal(b2.files.has('bettersync/b.png'), false);
+	assert.equal(b2.files.has(blobName), false);
+	assert.deepEqual(notices, ['BetterSync: Upload complete: 0 uploaded, 2 deleted, 0 unchanged, 0 failed']);
+
+	setRequestHandler(null);
+});
+
+test('downloadNow preserves an unsynced binary edit while restoring the blob', async () => {
+	notices.length = 0;
+	const base = new Uint8Array([1, 2]).buffer;
+	const local = new Uint8Array([5, 6]).buffer;
+	const remote = new Uint8Array([3, 4]).buffer;
+	const remoteHash = hashBytes(remote);
+	const b2 = makeMemoryB2([
+		['bettersync/data.png', JSON.stringify({ b: remoteHash }), 'stable-data', remoteHash],
+		[`bettersync/.bettersync-blobs/${remoteHash}`, remote],
+	]);
+	setRequestHandler(b2.handler);
+	const plugin = await makePlugin('blobs-conflict');
+	configurePlugin(plugin);
+	plugin.settings.knownRemotePaths = ['data.png'];
+	plugin.settings.fileIds = { 'data.png': 'stable-data' };
+	plugin.settings.syncedHashes = { 'stable-data': hashBytes(base) };
+	plugin.app.vault.files.push(new TFile('data.png', local));
+
+	await plugin.commands[1].callback();
+
+	const original = plugin.app.vault.files.find((entry) => entry.path === 'data.png');
+	assert.equal(readBytes(original.data).equals(Buffer.from(remote)), true);
+	const conflict = plugin.app.vault.files.find((entry) => entry.path.includes('(conflict from local'));
+	assert.ok(conflict);
+	assert.equal(readBytes(conflict.data).equals(Buffer.from(local)), true);
+	assert.deepEqual(notices, ['BetterSync: Download complete: 1 downloaded, 0 deleted, 0 unchanged, 0 failed']);
 
 	setRequestHandler(null);
 });

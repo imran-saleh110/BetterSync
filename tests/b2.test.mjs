@@ -176,6 +176,23 @@ test('listRemoteFiles follows pagination and reads stable IDs from file info', a
 	});
 });
 
+test('listRemoteFiles reads blob hashes from file info', async () => {
+	const file = {
+		fileName: 'vault/image.png',
+		fileId: 'id-image',
+		contentSha1: 'pointer-hash',
+		size: 20,
+		fileInfo: { 'bettersync-id': 'stable-image', 'bettersync-blob': 'blob-hash' },
+	};
+	const { request } = makeRequest([{ status: 200, json: { files: [file] } }]);
+
+	const result = await listRemoteFiles(auth, 'bucket-id', 'vault/', request);
+
+	assert.deepEqual(result, new Map([
+		['vault/image.png', { ...file, id: 'stable-image', blobHash: 'blob-hash' }],
+	]));
+});
+
 test('getUploadUrl returns upload credentials', async () => {
 	const upload = { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' };
 	const { request } = makeRequest([{ status: 200, json: upload }]);
@@ -219,6 +236,17 @@ test('uploadFile sends encoded file name, checksum, bytes and stable ID', async 
 	assert.equal(calls[0].headers.Authorization, 'upload-token');
 	assert.equal(calls[0].body, data);
 	assert.equal(calls[0].contentType, 'b2/x-auto');
+});
+
+test('uploadFile sends blob metadata when provided', async () => {
+	const upload = { uploadUrl: 'https://upload.example', authorizationToken: 'upload-token' };
+	const data = new TextEncoder().encode('bytes').buffer;
+	const { calls, request } = makeRequest([{ status: 200, json: { fileId: 'file-id' } }]);
+
+	await uploadFile(upload, 'vault/image.png', data, 'checksum', request, 'stable-id', 'blob-hash');
+
+	assert.equal(calls[0].headers['X-Bz-Info-betterSync-Id'], 'stable-id');
+	assert.equal(calls[0].headers['X-Bz-Info-betterSync-Blob'], 'blob-hash');
 });
 
 test('uploadFile omits stable ID metadata when none is provided', async () => {
